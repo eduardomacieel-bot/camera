@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vigia Wi-Fi</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#0f1216;color:#e8eaed;font-family:system-ui,sans-serif;max-width:640px;margin:auto}
+h1{font-size:22px}h2{font-size:17px;margin-top:24px}
+button,select,input{font-size:16px;padding:12px;border-radius:10px;border:1px solid #333b46;background:#1b2028;color:inherit;width:100%;margin:6px 0}
+button.p{background:#2563eb;border-color:#2563eb;font-weight:600}
+video{width:100%;background:#000;border-radius:10px;margin-top:8px}
+.hide{display:none!important}
+.code{font:700 28px monospace;letter-spacing:3px;text-align:center;padding:12px;border:1px dashed #556;border-radius:10px;user-select:all}
+.st{color:#9aa4b2;font-size:14px;margin:8px 0}
+.row{display:flex;gap:8px;align-items:center;border-bottom:1px solid #262c35;padding:4px 0}
+.row span{flex:1;font-size:14px}.row button{width:auto;padding:8px 12px}
+#black{position:fixed;inset:0;background:#000;color:#333;display:flex;align-items:center;justify-content:center;z-index:9}
+</style>
+</head>
+<body>
+<h1>📹 Vigia Wi-Fi</h1>
+
+<section id="home">
+  <button class="p" id="goCam">Este celular é a CÂMERA</button>
+  <button id="goView">Quero ASSISTIR</button>
+</section>
+
+<section id="cam" class="hide">
+  <div id="camSetup">
+    <label>Qual câmera
+      <select id="facing"><option value="environment">Traseira</option><option value="user">Frontal</option></select></label>
+    <label>Qualidade
+      <select id="rate">
+        <option value="400000">Econômica (cerca de 4 GB por dia)</option>
+        <option value="800000">Melhor (cerca de 9 GB por dia)</option>
+      </select></label>
+    <label>Espaço máximo para gravações
+      <select id="limit"><option value="1">1 GB</option><option value="2" selected>2 GB</option><option value="5">5 GB</option><option value="10">10 GB</option></select></label>
+    <label><input type="checkbox" id="audio" style="width:auto"> Gravar áudio também</label>
+    <button class="p" id="start">Iniciar câmera</button>
+  </div>
+  <div id="camLive" class="hide">
+    <p class="st">Código para assistir (não compartilhe):</p>
+    <div class="code" id="myCode"></div>
+    <div class="st" id="camStatus">Iniciando…</div>
+    <div class="st" id="recStatus"></div>
+    <video id="preview" autoplay muted playsinline></video>
+    <button id="dim">Escurecer a tela (toque 2x para voltar)</button>
+    <button id="newCode">Gerar novo código</button>
+  </div>
+</section>
+
+<section id="view" class="hide">
+  <input id="code" placeholder="Código da câmera" autocapitalize="characters" autocomplete="off">
+  <button class="p" id="connect">Conectar</button>
+  <div class="st" id="viewStatus"></div>
+  <video id="remote" autoplay muted playsinline controls></video>
+  <h2>Gravações</h2>
+  <button id="refresh">Atualizar lista</button>
+  <div class="st" id="dlStatus"></div>
+  <video id="player" class="hide" controls playsinline></video>
+  <a id="save" class="hide" style="color:#7ab0ff">Salvar este vídeo no celular</a>
+  <div id="list"></div>
+</section>
+
+<div id="black" class="hide">gravando</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const show = (id, on = true) => $(id).classList.toggle('hide', !on);
+const PREFIX = 'vigiawifi-';
+const PEER_OPTS = {config:{iceServers:[]}};   // sem servidores de retransmissão: só conecta na rede local
+const SEGMENT_MS = 5 * 60 * 1000;
+const CHUNK = 64 * 1024;
+const store = {
+  get(k){ try { return localStorage.getItem(k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} }
+};
+const fmt = t => new Date(t).toLocaleString('pt-BR');
+const mb = n => (n / 1048576).toFixed(1) + ' MB';
+
+/* ---------- banco de gravações ---------- */
+let dbp;
+function db(){
+  return dbp ||= new Promise((ok, no) => {
+    const r = indexedDB.open('vigia', 1);
+    r.onupgradeneeded = () => {
+      r.result.createObjectStore('meta', {keyPath:'id'});
+      r.result.createObjectStore('video');
+    };
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+async function tx(mode, fn){
+  const d = await db();
+  return new Promise((ok, no) => {
+    const t = d.transaction(['meta','video'], mode);
+    const req = fn(t.objectStore('meta'), t.objectStore('video'));
+    t.oncomplete = () => ok(req && req.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+}
+const allMeta = () => tx('readonly', m => m.getAll());
+const getVideo = id => tx('readonly', (m,v) => v.get(id));
+const remove = id => tx('readwrite', (m,v) => { m.delete(id); v.delete(id); });
+
+async function trim(maxBytes){
+  const list = await allMeta();
+  let total = list.reduce((s,x) => s + x.size, 0);
+  while (total > maxBytes && list.length > 1) {
+    const old = list.shift();
+    await remove(old.id);
+    total -= old.size;
+  }
+}
+async function saveSegment(id, blob, maxBytes){
+  const put = () => tx('readwrite', (m,v) => { m.put({id, size:blob.size, type:blob.type}); v.put(blob, id); });
+  try { await put(); }
+  catch { await trim(maxBytes / 2); await put(); }   // disco cheio: libera e tenta de novo
+  await trim(maxBytes);
+}
+
+/* ---------- CÂMERA ---------- */
+let stream, peer, wake;
+
+function newCode(){
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), n => abc[n % abc.length]).join('');
+}
+async function keepAwake(){
+  try { wake = await navigator.wakeLock.request('screen'); } catch {}
+}
+async function openCamera(){
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: $('facing').value, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:15} },
+    audio: $('audio').checked
+  });
+  $('preview').srcObject = stream;
+}
+function record(){
+  const type = ['video/webm;codecs=vp8','video/webm','video/mp4'].find(t => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(stream, { mimeType:type, videoBitsPerSecond:+$('rate').value });
+  const parts = [], id = Date.now(), max = +$('limit').value * 1024 ** 3;
+  rec.ondataavailable = e => e.data.size && parts.push(e.data);
+  rec.onstop = async () => {
+    try {
+      if (parts.length) await saveSegment(id, new Blob(parts, {type: rec.mimeType}), max);
+      const l = await allMeta();
+      $('recStatus').textContent = `🔴 Gravando. ${l.length} trecho(s) salvos, ${mb(l.reduce((s,x)=>s+x.size,0))}`;
+    } catch (e) { $('recStatus').textContent = '⚠️ Falha ao salvar: ' + (e && e.message); }
+  };
+  rec.start(1000);
+  $('recStatus').textContent = '🔴 Gravando (um arquivo a cada 5 minutos)';
+  setTimeout(async () => {
+    if (rec.state !== 'inactive') rec.stop();
+    if (stream.getVideoTracks()[0].readyState !== 'live') {
+      try { await openCamera(); } catch { return setTimeout(record, 5000); }
+    }
+    record();
+  }, SEGMENT_MS);
+}
+async function sendVideo(conn, id){
+  const blob = await getVideo(id);
+  if (!blob) return conn.send({t:'gone'});
+  conn.send({t:'file', id, size:blob.size, type:blob.type});
+  for (let o = 0; o < blob.size; o += CHUNK) {
+    while (conn.open && conn.dataChannel.bufferedAmount > 1_000_000) await new Promise(r => setTimeout(r, 30));
+    if (!conn.open) return;
+    conn.send({t:'chunk', data: await blob.slice(o, o + CHUNK).arrayBuffer()});
+  }
+  conn.send({t:'end'});
+}
+function startPeer(){
+  let code = store.get('camCode');
+  if (!code) { code = newCode(); store.set('camCode', code); }
+  $('myCode').textContent = code;
+  peer = new Peer(PREFIX + code, PEER_OPTS);
+  peer.on('open', () => $('camStatus').textContent = '🟢 Pronta para ser assistida');
+  peer.on('connection', conn => {
+    let call, sending = false;
+    conn.on('open', () => call = peer.call(conn.peer, stream));
+    conn.on('data', async msg => {
+      if (msg.t === 'list') conn.send({t:'list', items: await allMeta()});
+      if (msg.t === 'get' && !sending) {
+        sending = true;
+        try { await sendVideo(conn, msg.id); } finally { sending = false; }
+      }
+    });
+    conn.on('close', () => call && call.close());
+  });
+  peer.on('disconnected', () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
+  peer.on('error', e => {
+    $('camStatus').textContent = '⚠️ Sem conexão (' + e.type + '). A gravação continua. Tentando de novo…';
+    if (peer.destroyed) setTimeout(startPeer, 10000);
+  });
+}
+
+$('goCam').onclick = () => { show('home', false); show('cam'); };
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try { await openCamera(); }
+  catch (e) {
+    $('start').disabled = false;
+    return alert('Não consegui abrir a câmera. Abra a página por um endereço https:// e permita o acesso.\n\n' + e.message);
+  }
+  show('camSetup', false); show('camLive');
+  try { await navigator.storage.persist(); } catch {}
+  keepAwake();
+  record();
+  startPeer();
+};
+document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
+$('dim').onclick = () => show('black');
+$('black').ondblclick = () => show('black', false);
+$('newCode').onclick = () => {
+  if (!confirm('Quem usa o código atual perde o acesso. Continuar?')) return;
+  store.set('camCode', newCode());
+  peer.destroy();
+  startPeer();
+};
+
+/* ---------- ASSISTIR ---------- */
+let me, link, incoming, retry, url;
+
+function connect(){
+  clearTimeout(retry);
+  if (me) me.destroy();
+  incoming = null;
+  const code = $('code').value.trim().toUpperCase();
+  if (!code) return;
+  store.set('viewCode', code);
+  $('viewStatus').textContent = 'Conectando…';
+  const p = me = new Peer(PEER_OPTS);
+  const again = text => {
+    if (p !== me) return;
+    $('viewStatus').textContent = text + ' Tentando de novo…';
+    clearTimeout(retry);
+    retry = setTimeout(connect, 5000);
+  };
+  p.on('call', call => {
+    call.answer();
+    call.on('stream', s => { $('remote').srcObject = s; $('remote').play().catch(()=>{}); });
+  });
+  p.on('open', () => {
+    link = p.connect(PREFIX + code, {reliable:true});
+    link.on('open', () => { $('viewStatus').textContent = '🟢 Ao vivo'; link.send({t:'list'}); });
+    link.on('data', onData);
+    link.on('close', () => again('A conexão caiu.'));
+  });
+  p.on('error', e => again(e.type === 'peer-unavailable' ? 'Câmera não encontrada.' : 'Erro: ' + e.type + '.'));
+}
+function onData(msg){
+  if (msg.t === 'list') {
+    $('list').replaceChildren(...msg.items.reverse().map(it => {
+      const row = document.createElement('div'); row.className = 'row';
+      const s = document.createElement('span'); s.textContent = `${fmt(it.id)} (${mb(it.size)})`;
+      const b = document.createElement('button'); b.textContent = 'Ver';
+      b.onclick = () => {
+        if (incoming) return;
+        incoming = {parts:[], got:0};
+        $('dlStatus').textContent = 'Pedindo o vídeo…';
+        link.send({t:'get', id:it.id});
+      };
+      row.append(s, b); return row;
+    }));
+    if (!msg.items.length) $('list').textContent = 'Nenhum trecho salvo ainda (o primeiro aparece após 5 minutos).';
+  }
+  if (!incoming) return;
+  if (msg.t === 'file') Object.assign(incoming, msg, {t:undefined});
+  if (msg.t === 'chunk') {
+    incoming.parts.push(msg.data);
+    incoming.got += msg.data.byteLength;
+    $('dlStatus').textContent = `Baixando ${Math.round(100 * incoming.got / incoming.size)}%`;
+  }
+  if (msg.t === 'gone') { incoming = null; $('dlStatus').textContent = 'Esse trecho já foi apagado.'; }
+  if (msg.t === 'end') {
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(new Blob(incoming.parts, {type:incoming.type}));
+    $('player').src = url; show('player');
+    const ext = incoming.type.includes('mp4') ? 'mp4' : 'webm';
+    $('save').href = url; $('save').download = `camera-${incoming.id}.${ext}`; show('save');
+    $('dlStatus').textContent = 'Trecho de ' + fmt(incoming.id);
+    incoming = null;
+  }
+}
+$('goView').onclick = () => {
+  show('home', false); show('view');
+  $('code').value = store.get('viewCode') || '';
+  if ($('code').value) connect();
+};
+$('connect').onclick = connect;
+$('refresh').onclick = () => link && link.open && link.send({t:'list'});
+</script>
+</body>
+</html>

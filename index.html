@@ -38,6 +38,13 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
       </select></label>
     <label>Espaço máximo para gravações
       <select id="limit"><option value="1">1 GB</option><option value="2" selected>2 GB</option><option value="5">5 GB</option><option value="10">10 GB</option></select></label>
+    <label>Quando gravar
+      <select id="mode">
+        <option value="always">Sempre (marcando os trechos com movimento)</option>
+        <option value="motion">Só quando houver movimento (economiza espaço)</option>
+      </select></label>
+    <label>Sensibilidade do movimento
+      <select id="sens"><option value="alta">Alta</option><option value="media" selected>Média</option><option value="baixa">Baixa</option></select></label>
     <label><input type="checkbox" id="audio" style="width:auto"> Gravar áudio também</label>
     <button class="p" id="start">Iniciar câmera</button>
   </div>
@@ -47,6 +54,7 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
     <div class="st" id="camStatus">Iniciando…</div>
     <div class="st" id="recStatus"></div>
     <video id="preview" autoplay muted playsinline></video>
+    <button id="torchCam">🔦 Ligar lanterna</button>
     <button id="dim">Escurecer a tela (toque 2x para voltar)</button>
     <button id="newCode">Gerar novo código</button>
   </div>
@@ -56,9 +64,13 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
   <input id="code" placeholder="Código da câmera" autocapitalize="characters" autocomplete="off">
   <button class="p" id="connect">Conectar</button>
   <div class="st" id="viewStatus"></div>
+  <div class="st" id="motionBadge" style="color:#ffb454;font-weight:600"></div>
   <video id="remote" autoplay muted playsinline controls></video>
+  <button id="torchView" class="hide">🔦 Ligar lanterna</button>
+  <div class="st" id="torchStatus"></div>
   <h2>Gravações</h2>
   <button id="refresh">Atualizar lista</button>
+  <label class="st"><input type="checkbox" id="onlyMotion" style="width:auto"> Mostrar só trechos com movimento 🏃</label>
   <div class="st" id="dlStatus"></div>
   <video id="player" class="hide" controls playsinline></video>
   <a id="save" class="hide" style="color:#7ab0ff">Salvar este vídeo no celular</a>
@@ -117,15 +129,32 @@ async function trim(maxBytes){
     total -= old.size;
   }
 }
-async function saveSegment(id, blob, maxBytes){
-  const put = () => tx('readwrite', (m,v) => { m.put({id, size:blob.size, type:blob.type}); v.put(blob, id); });
+async function saveSegment(id, blob, maxBytes, extra = {}){
+  const put = () => tx('readwrite', (m,v) => { m.put({id, size:blob.size, type:blob.type, ...extra}); v.put(blob, id); });
   try { await put(); }
   catch { await trim(maxBytes / 2); await put(); }   // disco cheio: libera e tenta de novo
   await trim(maxBytes);
 }
 
 /* ---------- CÂMERA ---------- */
-let stream, peer, wake;
+let stream, peer, wake, torch = false;
+const viewers = new Set();
+
+const hasTorch = () => !!stream.getVideoTracks()[0].getCapabilities?.().torch;
+const torchLabel = on => on ? '🔦 Desligar lanterna' : '🔦 Ligar lanterna';
+function torchState(){ return {t:'torch', ok:hasTorch(), on:torch}; }
+async function setTorch(on){
+  let failed = false;
+  try {
+    if (!hasTorch()) throw new Error('sem lanterna');
+    await stream.getVideoTracks()[0].applyConstraints({advanced:[{torch:on}]});
+    torch = on;
+    ignoreUntil = Date.now() + 3000; prev = null;
+  } catch { failed = true; }
+  $('torchCam').textContent = hasTorch() ? torchLabel(torch) : 'Lanterna não disponível nesta câmera';
+  $('torchCam').disabled = !hasTorch();
+  viewers.forEach(c => c.open && c.send({...torchState(), failed}));
+}
 
 function newCode(){
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -140,28 +169,84 @@ async function openCamera(){
     audio: $('audio').checked
   });
   $('preview').srcObject = stream;
+  if (out) { out.getAudioTracks().forEach(t => out.removeTrack(t)); stream.getAudioTracks().forEach(t => out.addTrack(t)); }
+  setTimeout(() => setTorch(torch), 500);   // algumas câmeras só informam a lanterna depois de abrir
 }
-function record(){
+/* ---------- captura com data/hora, movimento e gravação ---------- */
+const POST_MS = 15000;                       // continua gravando 15 s depois do último movimento
+const THRESH = {alta:0.008, media:0.025, baixa:0.06};
+let out, cv, ctx, mcv, mctx, prev = null, motionNow = false, lastMotion = 0;
+let rec = null, reopening = false, ignoreUntil = 0, frameN = 0, savedText = '';
+
+function setupOutput(){
+  cv = document.createElement('canvas'); cv.width = 640; cv.height = 480;
+  ctx = cv.getContext('2d');
+  mcv = document.createElement('canvas'); mcv.width = 64; mcv.height = 48;
+  mctx = mcv.getContext('2d', {willReadFrequently:true});
+  out = cv.captureStream(15);
+  stream.getAudioTracks().forEach(t => out.addTrack(t));
+}
+function draw(){
+  const v = $('preview');
+  if (!v.videoWidth) return;
+  if (cv.width !== v.videoWidth) { cv.width = v.videoWidth; cv.height = v.videoHeight; }
+  ctx.drawImage(v, 0, 0, cv.width, cv.height);
+  const size = Math.max(12, Math.round(cv.height / 24));
+  ctx.font = `bold ${size}px monospace`; ctx.textBaseline = 'top';
+  const txt = new Date().toLocaleString('pt-BR');
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(4, 4, ctx.measureText(txt).width + size, size * 1.5);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(txt, 4 + size / 2, 4 + size * 0.25);
+  if (++frameN % 3 === 0) detect(v);
+}
+function detect(v){
+  mctx.drawImage(v, 0, 0, 64, 48);
+  const d = mctx.getImageData(0, 0, 64, 48).data;
+  const cur = new Uint8Array(64 * 48);
+  for (let i = 0; i < cur.length; i++) cur[i] = (d[i*4] * 3 + d[i*4+1] * 6 + d[i*4+2]) / 10;
+  const now = Date.now();
+  if (prev && now > ignoreUntil) {
+    let n = 0;
+    for (let i = 0; i < cur.length; i++) if (Math.abs(cur[i] - prev[i]) > 25) n++;
+    if (n / cur.length > THRESH[$('sens').value]) lastMotion = now;
+  }
+  prev = cur;
+  const on = now - lastMotion < 2000;
+  if (on !== motionNow) { motionNow = on; viewers.forEach(c => c.open && c.send({t:'motion', on})); }
+}
+function startRec(){
   const type = ['video/webm;codecs=vp8','video/webm','video/mp4'].find(t => MediaRecorder.isTypeSupported(t));
-  const rec = new MediaRecorder(stream, { mimeType:type, videoBitsPerSecond:+$('rate').value });
-  const parts = [], id = Date.now(), max = +$('limit').value * 1024 ** 3;
-  rec.ondataavailable = e => e.data.size && parts.push(e.data);
-  rec.onstop = async () => {
+  const r = new MediaRecorder(out, { mimeType:type, videoBitsPerSecond:+$('rate').value });
+  const info = { id:Date.now(), parts:[], start:Date.now(), motion:$('mode').value === 'motion' };
+  const max = +$('limit').value * 1024 ** 3;
+  r.ondataavailable = e => e.data.size && info.parts.push(e.data);
+  r.onstop = async () => {
     try {
-      if (parts.length) await saveSegment(id, new Blob(parts, {type: rec.mimeType}), max);
+      if (info.parts.length) await saveSegment(info.id, new Blob(info.parts, {type:r.mimeType}), max, {motion:info.motion});
       const l = await allMeta();
-      $('recStatus').textContent = `🔴 Gravando. ${l.length} trecho(s) salvos, ${mb(l.reduce((s,x)=>s+x.size,0))}`;
-    } catch (e) { $('recStatus').textContent = '⚠️ Falha ao salvar: ' + (e && e.message); }
+      savedText = `${l.length} trecho(s) salvos, ${mb(l.reduce((s,x) => s + x.size, 0))}`;
+    } catch (e) { savedText = '⚠️ Falha ao salvar: ' + (e && e.message); }
   };
-  rec.start(1000);
-  $('recStatus').textContent = '🔴 Gravando (um arquivo a cada 5 minutos)';
-  setTimeout(async () => {
-    if (rec.state !== 'inactive') rec.stop();
-    if (stream.getVideoTracks()[0].readyState !== 'live') {
-      try { await openCamera(); } catch { return setTimeout(record, 5000); }
-    }
-    record();
-  }, SEGMENT_MS);
+  r.start(1000);
+  rec = {r, info};
+}
+function stopRec(){ if (rec && rec.r.state !== 'inactive') rec.r.stop(); rec = null; }
+async function tick(){
+  if (reopening) return;
+  if (stream.getVideoTracks()[0].readyState !== 'live') {
+    reopening = true; stopRec();
+    try { await openCamera(); } catch {}
+    reopening = false;
+    return;
+  }
+  const now = Date.now(), only = $('mode').value === 'motion';
+  if (rec) {
+    if (motionNow) rec.info.motion = true;
+    if (now - rec.info.start >= SEGMENT_MS || (only && now - lastMotion > POST_MS)) stopRec();
+  }
+  if (!rec && (!only || now - lastMotion < 2000)) startRec();
+  $('recStatus').textContent = (rec ? (only ? '🔴 Gravando movimento' : '🔴 Gravando') : '👀 Vigiando, esperando movimento') + (savedText ? ' · ' + savedText : '');
 }
 async function sendVideo(conn, id){
   const blob = await getVideo(id);
@@ -182,15 +267,21 @@ function startPeer(){
   peer.on('open', () => $('camStatus').textContent = '🟢 Pronta para ser assistida');
   peer.on('connection', conn => {
     let call, sending = false;
-    conn.on('open', () => call = peer.call(conn.peer, stream));
+    conn.on('open', () => {
+      call = peer.call(conn.peer, out);
+      viewers.add(conn);
+      conn.send(torchState());
+      conn.send({t:'motion', on:motionNow});
+    });
     conn.on('data', async msg => {
+      if (msg.t === 'torch') await setTorch(!!msg.on);
       if (msg.t === 'list') conn.send({t:'list', items: await allMeta()});
       if (msg.t === 'get' && !sending) {
         sending = true;
         try { await sendVideo(conn, msg.id); } finally { sending = false; }
       }
     });
-    conn.on('close', () => call && call.close());
+    conn.on('close', () => { viewers.delete(conn); call && call.close(); });
   });
   peer.on('disconnected', () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
   peer.on('error', e => {
@@ -209,11 +300,14 @@ $('start').onclick = async () => {
   }
   show('camSetup', false); show('camLive');
   try { await navigator.storage.persist(); } catch {}
+  setupOutput();
+  setInterval(draw, 1000 / 15);
+  setInterval(tick, 1000);
   keepAwake();
-  record();
   startPeer();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
+$('torchCam').onclick = () => setTorch(!torch);
 $('dim').onclick = () => show('black');
 $('black').ondblclick = () => show('black', false);
 $('newCode').onclick = () => {
@@ -253,22 +347,34 @@ function connect(){
   });
   p.on('error', e => again(e.type === 'peer-unavailable' ? 'Câmera não encontrada.' : 'Erro: ' + e.type + '.'));
 }
+let items = [];
+function renderList(){
+  const only = $('onlyMotion').checked;
+  const rows = items.filter(it => !only || it.motion).map(it => {
+    const row = document.createElement('div'); row.className = 'row';
+    const s = document.createElement('span'); s.textContent = `${it.motion ? '🏃 ' : ''}${fmt(it.id)} (${mb(it.size)})`;
+    const b = document.createElement('button'); b.textContent = 'Ver';
+    b.onclick = () => {
+      if (incoming) return;
+      incoming = {parts:[], got:0};
+      $('dlStatus').textContent = 'Pedindo o vídeo…';
+      link.send({t:'get', id:it.id});
+    };
+    row.append(s, b); return row;
+  });
+  $('list').replaceChildren(...rows);
+  if (!rows.length) $('list').textContent = items.length ? 'Nenhum trecho com movimento.' : 'Nenhum trecho salvo ainda (o primeiro aparece após alguns minutos).';
+}
 function onData(msg){
-  if (msg.t === 'list') {
-    $('list').replaceChildren(...msg.items.reverse().map(it => {
-      const row = document.createElement('div'); row.className = 'row';
-      const s = document.createElement('span'); s.textContent = `${fmt(it.id)} (${mb(it.size)})`;
-      const b = document.createElement('button'); b.textContent = 'Ver';
-      b.onclick = () => {
-        if (incoming) return;
-        incoming = {parts:[], got:0};
-        $('dlStatus').textContent = 'Pedindo o vídeo…';
-        link.send({t:'get', id:it.id});
-      };
-      row.append(s, b); return row;
-    }));
-    if (!msg.items.length) $('list').textContent = 'Nenhum trecho salvo ainda (o primeiro aparece após 5 minutos).';
+  if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
+  if (msg.t === 'torch') {
+    show('torchView', msg.ok);
+    $('torchView').dataset.on = msg.on ? '1' : '';
+    $('torchView').textContent = torchLabel(msg.on);
+    $('torchStatus').textContent = !msg.ok ? 'Lanterna não disponível na câmera.' : msg.failed ? 'Não consegui mudar a lanterna.' : '';
+    return;
   }
+  if (msg.t === 'list') { items = msg.items.slice().reverse(); renderList(); }
   if (!incoming) return;
   if (msg.t === 'file') Object.assign(incoming, msg, {t:undefined});
   if (msg.t === 'chunk') {
@@ -293,6 +399,8 @@ $('goView').onclick = () => {
   if ($('code').value) connect();
 };
 $('connect').onclick = connect;
+$('onlyMotion').onchange = renderList;
+$('torchView').onclick = () => link && link.open && link.send({t:'torch', on:!$('torchView').dataset.on});
 $('refresh').onclick = () => link && link.open && link.send({t:'list'});
 </script>
 </body>

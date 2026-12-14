@@ -66,7 +66,7 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
   <div class="st" id="viewStatus"></div>
   <div class="st" id="motionBadge" style="color:#ffb454;font-weight:600"></div>
   <video id="remote" autoplay muted playsinline controls></video>
-  <button id="torchView" class="hide">🔦 Ligar lanterna</button>
+  <button id="torchView" class="p">🔦 Ligar lanterna</button>
   <div class="st" id="torchStatus"></div>
   <h2>Gravações</h2>
   <button id="refresh">Atualizar lista</button>
@@ -146,13 +146,11 @@ function torchState(){ return {t:'torch', ok:hasTorch(), on:torch}; }
 async function setTorch(on){
   let failed = false;
   try {
-    if (!hasTorch()) throw new Error('sem lanterna');
     await stream.getVideoTracks()[0].applyConstraints({advanced:[{torch:on}]});
     torch = on;
     ignoreUntil = Date.now() + 3000; prev = null;
   } catch { failed = true; }
-  $('torchCam').textContent = hasTorch() ? torchLabel(torch) : 'Lanterna não disponível nesta câmera';
-  $('torchCam').disabled = !hasTorch();
+  $('torchCam').textContent = failed ? '🔦 Não consegui ligar (use a câmera traseira)' : torchLabel(torch);
   viewers.forEach(c => c.open && c.send({...torchState(), failed}));
 }
 
@@ -170,7 +168,7 @@ async function openCamera(){
   });
   $('preview').srcObject = stream;
   if (out) { out.getAudioTracks().forEach(t => out.removeTrack(t)); stream.getAudioTracks().forEach(t => out.addTrack(t)); }
-  setTimeout(() => setTorch(torch), 500);   // algumas câmeras só informam a lanterna depois de abrir
+  setTimeout(() => hasTorch() && setTorch(torch), 500);   // algumas câmeras só informam a lanterna depois de abrir
 }
 /* ---------- captura com data/hora, movimento e gravação ---------- */
 const POST_MS = 15000;                       // continua gravando 15 s depois do último movimento
@@ -368,10 +366,9 @@ function renderList(){
 function onData(msg){
   if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
   if (msg.t === 'torch') {
-    show('torchView', msg.ok);
     $('torchView').dataset.on = msg.on ? '1' : '';
     $('torchView').textContent = torchLabel(msg.on);
-    $('torchStatus').textContent = !msg.ok ? 'Lanterna não disponível na câmera.' : msg.failed ? 'Não consegui mudar a lanterna.' : '';
+    $('torchStatus').textContent = msg.failed ? 'O celular da câmera não deixou ligar a lanterna. Ela só funciona na câmera traseira e em aparelhos compatíveis.' : '';
     return;
   }
   if (msg.t === 'list') { items = msg.items.slice().reverse(); renderList(); }

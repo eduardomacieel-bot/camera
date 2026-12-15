@@ -12,6 +12,12 @@ button,select,input{font-size:16px;padding:12px;border-radius:10px;border:1px so
 button.p{background:#2563eb;border-color:#2563eb;font-weight:600}
 video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 .hide{display:none!important}
+#zbox{position:relative;overflow:hidden;border-radius:10px;background:#000;margin-top:8px;touch-action:none;cursor:grab;user-select:none}
+#zbox:fullscreen{display:flex;align-items:center;border-radius:0}
+#zbox video{display:block;margin:0;border-radius:0;transform-origin:0 0;pointer-events:none}
+.zrow{display:flex;gap:6px;align-items:center;margin-top:6px}
+.zrow button{width:auto;margin:0;padding:10px 14px}
+.zrow input[type=range]{flex:1;padding:0;margin:0}
 #tl{cursor:pointer;position:relative;height:44px;background:#1b2028;border:1px solid #333b46;border-radius:8px;overflow:hidden;margin-top:6px}
 .seg{position:absolute;top:5px;bottom:5px;min-width:2px;pointer-events:none;background:#3b82f6;border-radius:2px;cursor:pointer}
 .seg.m{background:#ffb454}.seg.sel{outline:2px solid #fff;z-index:2}
@@ -72,7 +78,15 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
   <button class="p" id="connect">Conectar</button>
   <div class="st" id="viewStatus"></div>
   <div class="st" id="motionBadge" style="color:#ffb454;font-weight:600"></div>
-  <video id="remote" autoplay muted playsinline controls></video>
+  <div id="zbox"><video id="remote" autoplay muted playsinline></video></div>
+  <div class="zrow">
+    <button id="zOut" aria-label="Diminuir">−</button>
+    <input type="range" id="zoom" min="1" max="5" step="0.05" value="1" aria-label="Zoom">
+    <button id="zIn" aria-label="Aumentar">+</button>
+    <button id="zReset">1x</button>
+  </div>
+  <div class="zrow"><button id="mute" style="flex:1">🔇 Som desligado</button><button id="full" style="flex:1">⛶ Tela cheia</button></div>
+  <div class="st">Zoom: roda do mouse ou pinça com os dedos, arraste para mover, toque duas vezes para aproximar.</div>
   <button id="torchView" class="p">🔦 Ligar lanterna</button>
   <div class="st" id="torchStatus"></div>
   <h2>Gravações</h2>
@@ -355,6 +369,48 @@ function connect(){
   });
   p.on('error', e => again(e.type === 'peer-unavailable' ? 'Câmera não encontrada.' : 'Erro: ' + e.type + '.'));
 }
+/* zoom digital da imagem ao vivo */
+let z = 1, px = 0, py = 0;
+const zb = () => $('zbox'), zv = () => $('remote');
+function zApply(){
+  const w = zb().clientWidth, h = zv().clientHeight;
+  px = Math.min(0, Math.max(w - w * z, px));
+  py = Math.min(0, Math.max(h - h * z, py));
+  zv().style.transform = `translate(${px}px,${py}px) scale(${z})`;
+  $('zoom').value = z; $('zReset').textContent = (Math.round(z * 10) / 10) + 'x';
+}
+function zoomAt(nz, cx, cy){
+  nz = Math.min(5, Math.max(1, nz));
+  px = cx - (cx - px) * nz / z; py = cy - (cy - py) * nz / z; z = nz;
+  zApply();
+}
+const zCenter = () => [zb().clientWidth / 2, zv().clientHeight / 2];
+const zPos = e => { const r = zb().getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+const pts = new Map(); let lastDist = 0;
+zb().addEventListener('wheel', e => { e.preventDefault(); zoomAt(z * (e.deltaY < 0 ? 1.15 : 1 / 1.15), ...zPos(e)); }, {passive:false});
+zb().addEventListener('pointerdown', e => { zb().setPointerCapture(e.pointerId); pts.set(e.pointerId, zPos(e)); lastDist = 0; });
+zb().addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return;
+  const old = pts.get(e.pointerId), cur = zPos(e);
+  pts.set(e.pointerId, cur);
+  if (pts.size >= 2) {
+    const [a, b] = [...pts.values()], d = Math.hypot(a[0]-b[0], a[1]-b[1]);
+    if (lastDist) zoomAt(z * d / lastDist, (a[0]+b[0])/2, (a[1]+b[1])/2);
+    lastDist = d;
+  } else if (z > 1) { px += cur[0] - old[0]; py += cur[1] - old[1]; zApply(); }
+});
+const zUp = e => { pts.delete(e.pointerId); lastDist = 0; };
+zb().addEventListener('pointerup', zUp); zb().addEventListener('pointercancel', zUp);
+zb().addEventListener('dblclick', e => z > 1 ? (z = 1, px = py = 0, zApply()) : zoomAt(2.5, ...zPos(e)));
+$('zIn').onclick = () => zoomAt(z * 1.3, ...zCenter());
+$('zOut').onclick = () => zoomAt(z / 1.3, ...zCenter());
+$('zReset').onclick = () => { z = 1; px = py = 0; zApply(); };
+$('zoom').oninput = e => zoomAt(+e.target.value, ...zCenter());
+$('mute').onclick = () => { zv().muted = !zv().muted; $('mute').textContent = zv().muted ? '🔇 Som desligado' : '🔊 Som ligado'; };
+$('full').onclick = () => { const b = zb(); document.fullscreenElement ? document.exitFullscreen() : (b.requestFullscreen || b.webkitRequestFullscreen || (() => {})).call(b); };
+document.addEventListener('fullscreenchange', zApply);
+window.addEventListener('resize', zApply);
+
 let items = [], selected = 0, tlList = [];
 const DAY = 86400000;
 const startOfDay = t => { const d = new Date(t); d.setHours(0,0,0,0); return d.getTime(); };

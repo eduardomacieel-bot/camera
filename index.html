@@ -12,6 +12,10 @@ button,select,input{font-size:16px;padding:12px;border-radius:10px;border:1px so
 button.p{background:#2563eb;border-color:#2563eb;font-weight:600}
 video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 .hide{display:none!important}
+details{margin-top:10px}
+summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;cursor:pointer}
+#adjBox{padding:4px 2px}#adjBox label{display:flex;justify-content:space-between;margin-top:10px;font-size:15px}
+#adjBox input[type=range]{padding:0;margin:6px 0}
 #zbox{position:relative;overflow:hidden;border-radius:10px;background:#000;margin-top:8px;touch-action:none;cursor:grab;user-select:none}
 #zbox:fullscreen{display:flex;align-items:center;border-radius:0}
 #zbox video{display:block;margin:0;border-radius:0;transform-origin:0 0;pointer-events:none}
@@ -33,6 +37,7 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="shadowLift" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR id="gR" type="gamma" amplitude="1" exponent="1" offset="0"/><feFuncG id="gG" type="gamma" amplitude="1" exponent="1" offset="0"/><feFuncB id="gB" type="gamma" amplitude="1" exponent="1" offset="0"/></feComponentTransfer></filter></svg>
 <h1>📹 Vigia Wi-Fi</h1>
 
 <section id="home">
@@ -89,6 +94,22 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
   <div class="st">Zoom: roda do mouse ou pinça com os dedos, arraste para mover, toque duas vezes para aproximar.</div>
   <button id="torchView" class="p">🔦 Ligar lanterna</button>
   <div class="st" id="torchStatus"></div>
+  <details id="adj"><summary>⚙️ Ajustes de imagem (sol, brilho, foco)</summary>
+    <div id="adjBox">
+      <div class="st">Sol ao fundo deixando tudo claro? Diminua o brilho e aumente "Clarear sombras".</div>
+      <div id="expRow" class="hide"><label><span>☀️ Brilho (exposição)</span><span id="expVal"></span></label>
+        <input type="range" id="exp" min="-3" max="3" step="0.5" value="0"></div>
+      <div id="expNo" class="st hide">Este celular não deixa ajustar o brilho pela página. Use "Clarear sombras".</div>
+      <label><span>🌓 Clarear sombras</span><span id="balVal">0%</span></label>
+      <input type="range" id="bal" min="0" max="100" step="5" value="0">
+      <div id="focusRow" class="hide"><label><span>🎯 Foco</span></label>
+        <div class="zrow"><button id="fAuto" class="p" style="flex:1">Automático</button><button id="fMan" style="flex:1">Manual</button></div>
+        <input type="range" id="fDist" class="hide" min="0" max="1" step="0.01" value="0">
+        <div class="st hide" id="fHint">Esquerda: perto · direita: longe</div></div>
+      <div id="focusNo" class="st hide">Este celular não deixa controlar o foco pela página.</div>
+      <div class="st" id="adjFail"></div>
+    </div>
+  </details>
   <h2>Gravações</h2>
   <button id="refresh">Atualizar lista</button>
   <label class="st"><input type="checkbox" id="onlyMotion" style="width:auto"> Mostrar só trechos com movimento 🏃</label>
@@ -163,17 +184,63 @@ async function saveSegment(id, blob, maxBytes, extra = {}){
 /* ---------- CÂMERA ---------- */
 let stream, peer, wake, torch = false;
 const viewers = new Set();
+const toViewers = m => viewers.forEach(c => c.open && c.send(m));
+let adj = (() => { try { return JSON.parse(store.get('adj') || '{}'); } catch { return {}; } })();
+adj.bal = +adj.bal || 0;
+function setBalance(l){
+  adj.bal = l;
+  const e = 1 / (1 + l * 1.2);
+  ['gR','gG','gB'].forEach(i => $(i).setAttribute('exponent', e));
+}
+// aplica tudo junto, porque cada applyConstraints substitui o anterior
+async function applyAll(){
+  const t = stream.getVideoTracks()[0], c = t.getCapabilities?.() || {}, a = {};
+  if (c.torch || torch) a.torch = torch;
+  if (adj.exp != null && c.exposureCompensation) a.exposureCompensation = adj.exp;
+  if (adj.focusMode && Array.isArray(c.focusMode) && c.focusMode.includes(adj.focusMode)) {
+    a.focusMode = adj.focusMode;
+    if (adj.focusMode === 'manual' && adj.focusDist != null && c.focusDistance) a.focusDistance = adj.focusDist;
+  }
+  if (Object.keys(a).length) await t.applyConstraints({advanced:[a]});
+}
+function capsMsg(){
+  const t = stream.getVideoTracks()[0], c = t.getCapabilities?.() || {}, st = t.getSettings?.() || {};
+  const ex = c.exposureCompensation, fd = c.focusDistance;
+  return {t:'caps',
+    exp: ex ? {min:ex.min, max:ex.max, step:ex.step || 0.1, v: adj.exp ?? st.exposureCompensation ?? 0} : null,
+    focus: Array.isArray(c.focusMode) && c.focusMode.length ? {
+      modes: c.focusMode, mode: adj.focusMode || st.focusMode || c.focusMode[0],
+      dist: fd ? {min:fd.min, max:fd.max, step:fd.step || 0.01, v: adj.focusDist ?? st.focusDistance ?? fd.min} : null
+    } : null,
+    bal: adj.bal};
+}
+async function applyAdj(k, v){
+  const old = {...adj};
+  let failed = false;
+  try {
+    if (k === 'bal') setBalance(Math.min(1, Math.max(0, +v)));
+    else {
+      if (k === 'exp') adj.exp = +v;
+      if (k === 'focusMode') adj.focusMode = v;
+      if (k === 'focusDist') { adj.focusMode = 'manual'; adj.focusDist = +v; }
+      await applyAll();
+    }
+    store.set('adj', JSON.stringify(adj));
+  } catch { adj = old; failed = true; }
+  toViewers({...capsMsg(), failed});
+}
 
 const hasTorch = () => !!stream.getVideoTracks()[0].getCapabilities?.().torch;
 const torchLabel = on => on ? '🔦 Desligar lanterna' : '🔦 Ligar lanterna';
 function torchState(){ return {t:'torch', ok:hasTorch(), on:torch}; }
 async function setTorch(on){
   let failed = false;
+  const before = torch;
   try {
-    await stream.getVideoTracks()[0].applyConstraints({advanced:[{torch:on}]});
     torch = on;
+    await applyAll();
     ignoreUntil = Date.now() + 3000; prev = null;
-  } catch { failed = true; }
+  } catch { torch = before; failed = true; }
   $('torchCam').textContent = failed ? '🔦 Não consegui ligar (use a câmera traseira)' : torchLabel(torch);
   viewers.forEach(c => c.open && c.send({...torchState(), failed}));
 }
@@ -192,7 +259,7 @@ async function openCamera(){
   });
   $('preview').srcObject = stream;
   if (out) { out.getAudioTracks().forEach(t => out.removeTrack(t)); stream.getAudioTracks().forEach(t => out.addTrack(t)); }
-  setTimeout(() => hasTorch() && setTorch(torch), 500);   // algumas câmeras só informam a lanterna depois de abrir
+  setTimeout(async () => { try { await applyAll(); } catch {} toViewers(capsMsg()); }, 500);   // algumas câmeras só informam a lanterna depois de abrir
 }
 /* ---------- captura com data/hora, movimento e gravação ---------- */
 const POST_MS = 15000;                       // continua gravando 15 s depois do último movimento
@@ -212,7 +279,9 @@ function draw(){
   const v = $('preview');
   if (!v.videoWidth) return;
   if (cv.width !== v.videoWidth) { cv.width = v.videoWidth; cv.height = v.videoHeight; }
+  ctx.filter = adj.bal > 0 ? 'url(#shadowLift)' : 'none';
   ctx.drawImage(v, 0, 0, cv.width, cv.height);
+  ctx.filter = 'none';
   const size = Math.max(12, Math.round(cv.height / 24));
   ctx.font = `bold ${size}px monospace`; ctx.textBaseline = 'top';
   const txt = new Date().toLocaleString('pt-BR');
@@ -294,9 +363,11 @@ function startPeer(){
       viewers.add(conn);
       conn.send(torchState());
       conn.send({t:'motion', on:motionNow});
+      conn.send(capsMsg());
     });
     conn.on('data', async msg => {
       if (msg.t === 'torch') await setTorch(!!msg.on);
+      if (msg.t === 'adj') await applyAdj(msg.k, msg.v);
       if (msg.t === 'list') conn.send({t:'list', items: await allMeta()});
       if (msg.t === 'get' && !sending) {
         sending = true;
@@ -323,6 +394,7 @@ $('start').onclick = async () => {
   show('camSetup', false); show('camLive');
   try { await navigator.storage.persist(); } catch {}
   setupOutput();
+  setBalance(adj.bal);
   setInterval(draw, 1000 / 15);
   setInterval(tick, 1000);
   keepAwake();
@@ -450,7 +522,29 @@ function renderList(){
   $('list').replaceChildren(...rows);
   if (!rows.length) $('list').textContent = items.length ? 'Nenhum trecho neste dia.' : 'Nenhum trecho salvo ainda (o primeiro aparece após alguns minutos).';
 }
+let capsLast = null, adjTimer;
+const sendAdj = (k, v) => { clearTimeout(adjTimer); adjTimer = setTimeout(() => link && link.open && link.send({t:'adj', k, v}), 150); };
+const sendNow = (k, v) => link && link.open && link.send({t:'adj', k, v});
+function updateAdj(m){
+  capsLast = m;
+  const act = document.activeElement, e = $('exp'), d = $('fDist'), bal = $('bal');
+  show('expRow', !!m.exp); show('expNo', !m.exp);
+  if (m.exp && act !== e) { e.min = m.exp.min; e.max = m.exp.max; e.step = m.exp.step; e.value = m.exp.v; }
+  $('expVal').textContent = ((+e.value > 0 ? '+' : '') + (+e.value).toFixed(1));
+  show('focusRow', !!m.focus); show('focusNo', !m.focus);
+  if (m.focus) {
+    const man = m.focus.mode === 'manual';
+    $('fMan').classList.toggle('p', man); $('fAuto').classList.toggle('p', !man);
+    $('fMan').disabled = !m.focus.modes.includes('manual');
+    show('fDist', man && !!m.focus.dist); show('fHint', man && !!m.focus.dist);
+    if (m.focus.dist && act !== d) { d.min = m.focus.dist.min; d.max = m.focus.dist.max; d.step = m.focus.dist.step; d.value = m.focus.dist.v; }
+  }
+  if (act !== bal) bal.value = Math.round(m.bal * 100);
+  $('balVal').textContent = bal.value + '%';
+  $('adjFail').textContent = m.failed ? 'O celular da câmera não aceitou esse ajuste.' : '';
+}
 function onData(msg){
+  if (msg.t === 'caps') { updateAdj(msg); return; }
   if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
   if (msg.t === 'torch') {
     $('torchView').dataset.on = msg.on ? '1' : '';
@@ -484,6 +578,11 @@ $('goView').onclick = () => {
 };
 $('connect').onclick = connect;
 $('onlyMotion').onchange = renderList;
+$('exp').oninput = e => { $('expVal').textContent = (+e.target.value > 0 ? '+' : '') + (+e.target.value).toFixed(1); sendAdj('exp', +e.target.value); };
+$('bal').oninput = e => { $('balVal').textContent = e.target.value + '%'; sendAdj('bal', e.target.value / 100); };
+$('fDist').oninput = e => sendAdj('focusDist', +e.target.value);
+$('fMan').onclick = () => sendNow('focusMode', 'manual');
+$('fAuto').onclick = () => { const m = capsLast && capsLast.focus ? capsLast.focus.modes : []; sendNow('focusMode', m.includes('continuous') ? 'continuous' : (m.find(x => x !== 'manual' && x !== 'none') || 'continuous')); };
 $('tl').onclick = e => {
   const r = $('tl').getBoundingClientRect(), t = day + (e.clientX - r.left) / r.width * DAY;
   let best = null, dist = Infinity;

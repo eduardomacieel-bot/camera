@@ -12,6 +12,13 @@ button,select,input{font-size:16px;padding:12px;border-radius:10px;border:1px so
 button.p{background:#2563eb;border-color:#2563eb;font-weight:600}
 video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 .hide{display:none!important}
+#tl{cursor:pointer;position:relative;height:44px;background:#1b2028;border:1px solid #333b46;border-radius:8px;overflow:hidden;margin-top:6px}
+.seg{position:absolute;top:5px;bottom:5px;min-width:2px;pointer-events:none;background:#3b82f6;border-radius:2px;cursor:pointer}
+.seg.m{background:#ffb454}.seg.sel{outline:2px solid #fff;z-index:2}
+#tlAxis{position:relative;height:18px;font-size:11px;color:#9aa4b2;margin-bottom:6px}
+#tlAxis span{position:absolute;transform:translateX(-50%)}
+#tlAxis span:first-child{transform:none}#tlAxis span:last-child{transform:translateX(-100%)}
+.legend{font-size:12px;color:#9aa4b2}
 .code{font:700 28px monospace;letter-spacing:3px;text-align:center;padding:12px;border:1px dashed #556;border-radius:10px;user-select:all}
 .st{color:#9aa4b2;font-size:14px;margin:8px 0}
 .row{display:flex;gap:8px;align-items:center;border-bottom:1px solid #262c35;padding:4px 0}
@@ -74,6 +81,9 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
   <div class="st" id="dlStatus"></div>
   <video id="player" class="hide" controls playsinline></video>
   <a id="save" class="hide" style="color:#7ab0ff">Salvar este vídeo no celular</a>
+  <div class="row" style="border:0"><button id="dayPrev" style="width:auto">‹</button><span id="dayLabel" style="text-align:center;font-weight:600"></span><button id="dayNext" style="width:auto">›</button></div>
+  <div id="tl"></div><div id="tlAxis"></div>
+  <div class="legend">🟧 com movimento &nbsp; 🟦 sem movimento &nbsp; (toque em um bloco para assistir)</div>
   <div id="list"></div>
 </section>
 
@@ -221,7 +231,7 @@ function startRec(){
   r.ondataavailable = e => e.data.size && info.parts.push(e.data);
   r.onstop = async () => {
     try {
-      if (info.parts.length) await saveSegment(info.id, new Blob(info.parts, {type:r.mimeType}), max, {motion:info.motion});
+      if (info.parts.length) await saveSegment(info.id, new Blob(info.parts, {type:r.mimeType}), max, {motion:info.motion, end:Date.now()});
       const l = await allMeta();
       savedText = `${l.length} trecho(s) salvos, ${mb(l.reduce((s,x) => s + x.size, 0))}`;
     } catch (e) { savedText = '⚠️ Falha ao salvar: ' + (e && e.message); }
@@ -345,23 +355,44 @@ function connect(){
   });
   p.on('error', e => again(e.type === 'peer-unavailable' ? 'Câmera não encontrada.' : 'Erro: ' + e.type + '.'));
 }
-let items = [];
+let items = [], selected = 0, tlList = [];
+const DAY = 86400000;
+const startOfDay = t => { const d = new Date(t); d.setHours(0,0,0,0); return d.getTime(); };
+let day = startOfDay(Date.now());
+function openItem(it){
+  if (incoming || !link) return;
+  selected = it.id; renderList();
+  incoming = {parts:[], got:0};
+  $('dlStatus').textContent = 'Pedindo o vídeo…';
+  link.send({t:'get', id:it.id});
+}
 function renderList(){
-  const only = $('onlyMotion').checked;
-  const rows = items.filter(it => !only || it.motion).map(it => {
+  const only = $('onlyMotion').checked, today = startOfDay(Date.now());
+  const list = items.filter(it => it.id >= day && it.id < day + DAY && (!only || it.motion));
+  $('dayLabel').textContent = new Date(day).toLocaleDateString('pt-BR', {weekday:'short', day:'2-digit', month:'2-digit'}) + (day === today ? ' (hoje)' : '');
+  $('dayNext').disabled = day >= today;
+  const tl = $('tl'), axis = $('tlAxis');
+  tlList = list;
+  tl.replaceChildren(...list.map(it => {
+    const end = Math.min(it.end || it.id + SEGMENT_MS, day + DAY);
+    const d = document.createElement('div');
+    d.className = 'seg' + (it.motion ? ' m' : '') + (it.id === selected ? ' sel' : '');
+    d.style.left = ((it.id - day) / DAY * 100) + '%';
+    d.style.width = (Math.max(end - it.id, 0) / DAY * 100) + '%';
+    d.title = `${new Date(it.id).toLocaleTimeString('pt-BR')} (${mb(it.size)})`;
+    return d;
+  }));
+  if (!axis.childElementCount) for (let h = 0; h <= 24; h += 3) {
+    const sp = document.createElement('span'); sp.textContent = h + 'h'; sp.style.left = (h / 24 * 100) + '%'; axis.append(sp);
+  }
+  const rows = list.map(it => {
     const row = document.createElement('div'); row.className = 'row';
-    const s = document.createElement('span'); s.textContent = `${it.motion ? '🏃 ' : ''}${fmt(it.id)} (${mb(it.size)})`;
-    const b = document.createElement('button'); b.textContent = 'Ver';
-    b.onclick = () => {
-      if (incoming) return;
-      incoming = {parts:[], got:0};
-      $('dlStatus').textContent = 'Pedindo o vídeo…';
-      link.send({t:'get', id:it.id});
-    };
-    row.append(s, b); return row;
+    const sp = document.createElement('span'); sp.textContent = `${it.motion ? '🏃 ' : ''}${new Date(it.id).toLocaleTimeString('pt-BR')} (${mb(it.size)})`;
+    const b = document.createElement('button'); b.textContent = 'Ver'; b.onclick = () => openItem(it);
+    row.append(sp, b); return row;
   });
   $('list').replaceChildren(...rows);
-  if (!rows.length) $('list').textContent = items.length ? 'Nenhum trecho com movimento.' : 'Nenhum trecho salvo ainda (o primeiro aparece após alguns minutos).';
+  if (!rows.length) $('list').textContent = items.length ? 'Nenhum trecho neste dia.' : 'Nenhum trecho salvo ainda (o primeiro aparece após alguns minutos).';
 }
 function onData(msg){
   if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
@@ -397,6 +428,18 @@ $('goView').onclick = () => {
 };
 $('connect').onclick = connect;
 $('onlyMotion').onchange = renderList;
+$('tl').onclick = e => {
+  const r = $('tl').getBoundingClientRect(), t = day + (e.clientX - r.left) / r.width * DAY;
+  let best = null, dist = Infinity;
+  for (const it of tlList) {
+    const end = it.end || it.id + SEGMENT_MS;
+    const d = t < it.id ? it.id - t : t > end ? t - end : 0;
+    if (d < dist) { dist = d; best = it; }
+  }
+  if (best && dist <= 30 * 60000) openItem(best);   // toque perto de um trecho (até 30 min)
+};
+$('dayPrev').onclick = () => { day -= DAY; renderList(); };
+$('dayNext').onclick = () => { if (day < startOfDay(Date.now())) { day += DAY; renderList(); } };
 $('torchView').onclick = () => link && link.open && link.send({t:'torch', on:!$('torchView').dataset.on});
 $('refresh').onclick = () => link && link.open && link.send({t:'list'});
 </script>

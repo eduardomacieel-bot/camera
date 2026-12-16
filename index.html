@@ -15,6 +15,11 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 #sndBox h3{font-size:14px;color:#9aa4b2;margin:14px 0 6px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid2 button{margin:0}
 .danger{background:#dc2626!important;border-color:#dc2626!important;font-weight:600}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:45vh;overflow:auto;padding:2px;margin-top:8px;align-content:start}
+.card{background:#1b2028;border:1px solid #333b46;border-radius:10px;padding:10px;cursor:pointer}
+.card:hover{border-color:#5b6675}.card.m{border-left:4px solid #ffb454}.card.sel{border-color:#fff;background:#232a35}
+#player{max-height:45vh;aspect-ratio:4/3;object-fit:contain}
+.btnlink{display:block;text-align:center;padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;color:#7ab0ff;text-decoration:none;flex:1}
 #talk.on{background:#dc2626;border-color:#dc2626}
 details{margin-top:10px}
 summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;cursor:pointer}
@@ -138,12 +143,14 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
   <h2>Gravações</h2>
   <button id="refresh">Atualizar lista</button>
   <label class="st"><input type="checkbox" id="onlyMotion" style="width:auto"> Mostrar só trechos com movimento 🏃</label>
-  <div class="st" id="dlStatus"></div>
-  <video id="player" class="hide" controls playsinline></video>
-  <a id="save" class="hide" style="color:#7ab0ff">Salvar este vídeo no celular</a>
   <div class="row" style="border:0"><button id="dayPrev" style="width:auto">‹</button><span id="dayLabel" style="text-align:center;font-weight:600"></span><button id="dayNext" style="width:auto">›</button></div>
   <div id="tl"></div><div id="tlAxis"></div>
   <div class="legend">🟧 com movimento &nbsp; 🟦 sem movimento &nbsp; (toque em um bloco para assistir)</div>
+  <div id="playBox">
+    <div class="st" id="dlStatus"></div>
+    <video id="player" class="hide" controls playsinline></video>
+    <div class="zrow"><a id="save" class="hide btnlink">⬇️ Salvar este vídeo</a><button id="closePlayer" class="hide" style="flex:1">✕ Fechar vídeo</button></div>
+  </div>
   <div id="list"></div>
 </section>
 
@@ -584,8 +591,10 @@ const DAY = 86400000;
 const startOfDay = t => { const d = new Date(t); d.setHours(0,0,0,0); return d.getTime(); };
 let day = startOfDay(Date.now());
 function openItem(it){
-  if (incoming || !link) return;
+  if (!link) return;
+  if (incoming) { $('dlStatus').textContent = 'Aguarde o vídeo atual terminar de carregar…'; return; }
   selected = it.id; renderList();
+  $('playBox').scrollIntoView({behavior:'smooth', block:'nearest'});
   incoming = {parts:[], got:0};
   $('dlStatus').textContent = 'Pedindo o vídeo…';
   link.send({t:'get', id:it.id});
@@ -610,10 +619,17 @@ function renderList(){
     const sp = document.createElement('span'); sp.textContent = h + 'h'; sp.style.left = (h / 24 * 100) + '%'; axis.append(sp);
   }
   const rows = list.map(it => {
-    const row = document.createElement('div'); row.className = 'row';
-    const sp = document.createElement('span'); sp.textContent = `${it.motion ? '🏃 ' : ''}${new Date(it.id).toLocaleTimeString('pt-BR')} (${mb(it.size)})`;
-    const b = document.createElement('button'); b.textContent = 'Ver'; b.onclick = () => openItem(it);
-    row.append(sp, b); return row;
+    const c = document.createElement('div');
+    c.className = 'card' + (it.motion ? ' m' : '') + (it.id === selected ? ' sel' : '');
+    c.tabIndex = 0; c.setAttribute('role', 'button');
+    const t = document.createElement('div'); t.style.fontWeight = '600';
+    t.textContent = (it.motion ? '🏃 ' : '') + new Date(it.id).toLocaleTimeString('pt-BR');
+    const z = document.createElement('div'); z.className = 'st'; z.style.margin = '2px 0 0';
+    z.textContent = '▶ ' + mb(it.size);
+    c.append(t, z);
+    c.onclick = () => openItem(it);
+    c.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openItem(it); } };
+    return c;
   });
   $('list').replaceChildren(...rows);
   if (!rows.length) $('list').textContent = items.length ? 'Nenhum trecho neste dia.' : 'Nenhum trecho salvo ainda (o primeiro aparece após alguns minutos).';
@@ -732,6 +748,8 @@ function onData(msg){
     const ext = incoming.type.includes('mp4') ? 'mp4' : 'webm';
     $('save').href = url; $('save').download = `camera-${incoming.id}.${ext}`; show('save');
     $('dlStatus').textContent = 'Trecho de ' + fmt(incoming.id);
+    show('closePlayer'); $('player').play().catch(() => {});
+    $('playBox').scrollIntoView({behavior:'smooth', block:'nearest'});
     incoming = null;
   }
 }
@@ -742,6 +760,11 @@ $('goView').onclick = () => {
 };
 $('connect').onclick = connect;
 $('onlyMotion').onchange = renderList;
+$('player').addEventListener('loadedmetadata', () => $('playBox').scrollIntoView({behavior:'smooth', block:'nearest'}));
+$('closePlayer').onclick = () => {
+  $('player').pause(); show('player', false); show('save', false); show('closePlayer', false);
+  $('dlStatus').textContent = ''; selected = 0; renderList();
+};
 $('exp').oninput = e => { $('expVal').textContent = (+e.target.value > 0 ? '+' : '') + (+e.target.value).toFixed(1); sendAdj('exp', +e.target.value); };
 $('bal').oninput = e => { $('balVal').textContent = e.target.value + '%'; sendAdj('bal', e.target.value / 100); };
 $('fDist').oninput = e => sendAdj('focusDist', +e.target.value);

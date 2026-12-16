@@ -12,6 +12,9 @@ button,select,input{font-size:16px;padding:12px;border-radius:10px;border:1px so
 button.p{background:#2563eb;border-color:#2563eb;font-weight:600}
 video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 .hide{display:none!important}
+#sndBox h3{font-size:14px;color:#9aa4b2;margin:14px 0 6px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid2 button{margin:0}
+.danger{background:#dc2626!important;border-color:#dc2626!important;font-weight:600}
 #talk.on{background:#dc2626;border-color:#dc2626}
 details{margin-top:10px}
 summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;cursor:pointer}
@@ -75,6 +78,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
     <video id="preview" autoplay muted playsinline></video>
     <audio id="talkAudio" autoplay></audio>
     <div class="st" id="talkStatus"></div>
+    <div class="st" id="sndStatus"></div>
     <button id="torchCam">🔦 Ligar lanterna</button>
     <button id="dim">Escurecer a tela (toque 2x para voltar)</button>
     <button id="newCode">Gerar novo código</button>
@@ -98,6 +102,20 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
   <div class="st" id="pipMsg">Deixa o vídeo numa janelinha por cima de outras abas e programas.</div>
   <button id="talk" class="p" style="touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none">🎤 Segure para falar</button>
   <div class="st" id="talkMsg">Sua voz sai no celular da câmera. Deixe o volume dele alto.</div>
+  <details open id="snd"><summary>🔊 Sons e frases (tocam no celular da câmera)</summary>
+    <div id="sndBox">
+      <div class="grid2" style="margin-top:8px">
+        <button id="sSiren" class="p">🚨 Sirene</button><button id="sWhistle">📣 Apito</button>
+        <button id="sBeep">🔔 Bipes</button><button id="sStop" class="danger">⏹ Parar tudo</button>
+      </div>
+      <h3>Frases prontas</h3>
+      <div class="grid2" id="phrases"></div>
+      <h3>Digitar uma frase</h3>
+      <input id="sayText" maxlength="200" placeholder="O que o celular da câmera deve falar?" autocomplete="off">
+      <button id="sSay">🗣️ Falar</button>
+      <div class="st" id="sndMsg">A sirene para sozinha em 30 segundos. Deixe o volume do celular da câmera alto.</div>
+    </div>
+  </details>
   <div class="st">Zoom: roda do mouse ou pinça com os dedos, arraste para mover, toque duas vezes para aproximar.</div>
   <button id="torchView" class="p">🔦 Ligar lanterna</button>
   <div class="st" id="torchStatus"></div>
@@ -357,6 +375,64 @@ async function sendVideo(conn, id){
   }
   conn.send({t:'end'});
 }
+/* ---------- sons e voz tocados no celular da câmera ---------- */
+const SIREN_MS = 30000;
+let actx = null, sirenNode = null, sirenTimer = 0, sndTimer = 0;
+function audioCtx(){
+  actx ||= new (window.AudioContext || window.webkitAudioContext)();
+  if (actx.state === 'suspended') actx.resume();
+  return actx;
+}
+function playTone(type, freq, start, dur, vol, lfoHz = 0, lfoDepth = 0){
+  const c = audioCtx(), t0 = c.currentTime + start;
+  const o = c.createOscillator(), g = c.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(vol, t0 + 0.02);
+  g.gain.setValueAtTime(vol, Math.max(t0 + 0.02, t0 + dur - 0.03));
+  g.gain.linearRampToValueAtTime(0, t0 + dur);
+  o.connect(g).connect(c.destination);
+  if (lfoHz) {
+    const l = c.createOscillator(), lg = c.createGain();
+    l.frequency.value = lfoHz; lg.gain.value = lfoDepth;
+    l.connect(lg).connect(o.frequency); l.start(t0); l.stop(t0 + dur);
+  }
+  o.start(t0); o.stop(t0 + dur);
+  return o;
+}
+function stopSiren(){
+  clearTimeout(sirenTimer);
+  if (sirenNode) { try { sirenNode.stop(); } catch {} sirenNode = null; }
+}
+function speak(text){
+  const ss = window.speechSynthesis;
+  if (!ss || typeof SpeechSynthesisUtterance === 'undefined') throw new Error('sem voz');
+  ss.cancel();
+  const u = new SpeechSynthesisUtterance(String(text).slice(0, 200));
+  u.lang = 'pt-BR'; u.volume = 1; u.rate = 1; u.pitch = 1;
+  const v = ss.getVoices().find(x => /pt[-_]BR/i.test(x.lang));
+  if (v) u.voice = v;
+  ss.speak(u);
+}
+function sndStatus(txt, ms){
+  clearTimeout(sndTimer);
+  $('sndStatus').textContent = txt;
+  if (ms) sndTimer = setTimeout(() => $('sndStatus').textContent = '', ms);
+}
+function playSound(k, text){
+  if (k === 'stop') { stopSiren(); try { window.speechSynthesis && speechSynthesis.cancel(); } catch {} return sndStatus(''); }
+  if (k === 'siren') {
+    stopSiren();
+    sirenNode = playTone('sawtooth', 900, 0, SIREN_MS / 1000, 0.9, 1.1, 350);
+    sirenTimer = setTimeout(() => { stopSiren(); sndStatus(''); }, SIREN_MS + 200);
+    return sndStatus('🚨 Sirene tocando');
+  }
+  if (k === 'whistle') { playTone('triangle', 2900, 0, 0.35, 0.9, 38, 350); playTone('triangle', 2900, 0.5, 0.8, 0.9, 38, 350); return sndStatus('📣 Apito', 3000); }
+  if (k === 'beep') { for (let i = 0; i < 3; i++) playTone('square', 1000, i * 0.25, 0.15, 0.6); return sndStatus('🔔 Bipes', 3000); }
+  if (k === 'say' && typeof text === 'string' && text.trim()) { speak(text); return sndStatus('🗣️ Falando: ' + text.slice(0, 60), 5000); }
+  throw new Error('comando inválido');
+}
+
 function startPeer(){
   let code = store.get('camCode');
   if (!code) { code = newCode(); store.set('camCode', code); }
@@ -381,6 +457,11 @@ function startPeer(){
     conn.on('data', async msg => {
       if (msg.t === 'torch') await setTorch(!!msg.on);
       if (msg.t === 'adj') await applyAdj(msg.k, msg.v);
+      if (msg.t === 'snd') {
+        let ok = true;
+        try { playSound(msg.k, msg.text); } catch { ok = false; }
+        conn.send({t:'sndr', ok, k:msg.k});
+      }
       if (msg.t === 'talk') $('talkStatus').textContent = msg.on ? '🔊 Voz de quem assiste saindo agora' : '';
       if (msg.t === 'list') conn.send({t:'list', items: await allMeta()});
       if (msg.t === 'get' && !sending) {
@@ -409,6 +490,7 @@ $('start').onclick = async () => {
   try { await navigator.storage.persist(); } catch {}
   setupOutput();
   setBalance(adj.bal);
+  try { audioCtx(); const u = new SpeechSynthesisUtterance(''); u.volume = 0; speechSynthesis.speak(u); speechSynthesis.getVoices(); } catch {}
   setInterval(draw, 1000 / 15);
   setInterval(tick, 1000);
   keepAwake();
@@ -549,6 +631,23 @@ $('pip').onclick = async () => {
 };
 zv().addEventListener('enterpictureinpicture', () => $('pip').textContent = '🖼️ Fechar miniatura');
 zv().addEventListener('leavepictureinpicture', () => { $('pip').textContent = '🖼️ Miniatura flutuante'; $('pipMsg').textContent = 'Deixa o vídeo numa janelinha por cima de outras abas e programas.'; });
+// frases prontas: para mudar, é só editar esta lista
+const PHRASES = ['Maya vem cá!', 'Adriana chata!', 'Bom dia!', 'Quem está aí?', 'Xispa, gato!!', 'Rapariga!'];
+let sndMsgTimer;
+function sendSnd(k, text){
+  if (!link || !link.open) { $('sndMsg').textContent = 'Conecte à câmera primeiro.'; return; }
+  link.send({t:'snd', k, text});
+}
+PHRASES.forEach(f => {
+  const b = document.createElement('button'); b.textContent = '💬 ' + f; b.onclick = () => sendSnd('say', f);
+  $('phrases').append(b);
+});
+$('sSiren').onclick = () => sendSnd('siren');
+$('sWhistle').onclick = () => sendSnd('whistle');
+$('sBeep').onclick = () => sendSnd('beep');
+$('sStop').onclick = () => sendSnd('stop');
+$('sSay').onclick = () => { const t = $('sayText').value.trim(); if (t) sendSnd('say', t); };
+$('sayText').onkeydown = e => { if (e.key === 'Enter') $('sSay').click(); };
 let mic = null, micCall = null, talking = false, muteBefore = true, didMute = false;
 async function talkStart(){
   if (talking || !link || !link.open) return;
@@ -604,6 +703,12 @@ function updateAdj(m){
 }
 function onData(msg){
   if (msg.t === 'caps') { updateAdj(msg); return; }
+  if (msg.t === 'sndr') {
+    $('sndMsg').textContent = msg.ok ? '✓ Enviado' : 'O celular da câmera não conseguiu tocar. Confira o volume e se ele tem voz em português.';
+    clearTimeout(sndMsgTimer);
+    sndMsgTimer = setTimeout(() => $('sndMsg').textContent = 'A sirene para sozinha em 30 segundos. Deixe o volume do celular da câmera alto.', 4000);
+    return;
+  }
   if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
   if (msg.t === 'torch') {
     $('torchView').dataset.on = msg.on ? '1' : '';

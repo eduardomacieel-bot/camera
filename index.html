@@ -21,6 +21,40 @@ video{width:100%;background:#000;border-radius:10px;margin-top:8px}
 #player{max-height:45vh;aspect-ratio:4/3;object-fit:contain}
 .btnlink{display:block;text-align:center;padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;color:#7ab0ff;text-decoration:none;flex:1}
 #talk.on{background:#dc2626;border-color:#dc2626}
+/* animações dos botões de quem assiste */
+#view button{position:relative;overflow:hidden;transition:transform .12s ease,box-shadow .25s ease,background-color .2s ease,border-color .2s ease,filter .2s ease}
+@media (hover:hover){#view button:not(:disabled):hover{transform:translateY(-1px);filter:brightness(1.15)}}
+#view button:not(:disabled):active{transform:scale(.96);filter:brightness(.92)}
+.ripple{position:absolute;border-radius:50%;background:rgba(255,255,255,.38);transform:scale(0);animation:ripple .6s ease-out forwards;pointer-events:none}
+@keyframes ripple{to{transform:scale(1);opacity:0}}
+.sent{animation:pop .55s ease}
+@keyframes pop{0%{box-shadow:0 0 0 0 rgba(52,211,153,.75)}35%{transform:scale(1.05)}100%{box-shadow:0 0 0 16px rgba(52,211,153,0)}}
+#torchView[data-on="1"]{background:#d97706;border-color:#f59e0b;animation:glow 1.6s ease-in-out infinite}
+@keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(251,191,36,.55)}50%{box-shadow:0 0 20px 5px rgba(251,191,36,.4)}}
+#blinkView[data-on="1"]{background:#d97706;border-color:#f59e0b;animation:flick .6s ease-in-out infinite alternate}
+@keyframes flick{from{filter:brightness(1.5)}to{filter:brightness(.65)}}
+#sSiren.playing{background:#dc2626!important;border-color:#dc2626!important;animation:shake .45s linear infinite}
+@keyframes shake{0%,100%{transform:translateX(0);box-shadow:0 0 0 0 rgba(239,68,68,.6)}25%{transform:translateX(-2px)}50%{box-shadow:0 0 16px 4px rgba(239,68,68,.5)}75%{transform:translateX(2px)}}
+#talk.on{animation:talkPulse 1s ease-out infinite}
+@keyframes talkPulse{0%{box-shadow:0 0 0 0 rgba(239,68,68,.7)}100%{box-shadow:0 0 0 18px rgba(239,68,68,0)}}
+#motionBadge:not(:empty){animation:fade 1s ease-in-out infinite alternate}
+@keyframes fade{from{opacity:1}to{opacity:.45}}
+.card.enter{animation:cardIn .35s ease both}
+@keyframes cardIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#player:not(.hide){animation:cardIn .35s ease}
+.card.sel{animation:selPulse 1.8s ease-in-out infinite}
+@keyframes selPulse{50%{box-shadow:0 0 12px 2px rgba(255,255,255,.28)}}
+/* bateria da câmera */
+.bat{display:flex;align-items:center;gap:8px;font-size:14px;color:#9aa4b2;margin:6px 0}
+.batIcon{position:relative;width:34px;height:16px;border:2px solid #9aa4b2;border-radius:4px;padding:1px;flex:none}
+.batIcon:after{content:"";position:absolute;right:-6px;top:3px;width:3px;height:6px;background:#9aa4b2;border-radius:0 2px 2px 0}
+.batIcon i{display:block;height:100%;width:0;background:#34d399;border-radius:2px;transition:width .6s ease,background-color .3s ease}
+.bat.mid .batIcon i{background:#fbbf24}.bat.low .batIcon i{background:#ef4444}
+.bat.chg .batIcon i{animation:charge 1.6s ease-in-out infinite}
+@keyframes charge{50%{filter:brightness(1.7)}}
+.bat.low:not(.chg) .batIcon{border-color:#ef4444;animation:lowPulse 1s ease-in-out infinite}
+@keyframes lowPulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
 details{margin-top:10px}
 summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2028;cursor:pointer}
 #adjBox{padding:4px 2px}#adjBox label{display:flex;justify-content:space-between;margin-top:10px;font-size:15px}
@@ -80,6 +114,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
     <div class="code" id="myCode"></div>
     <div class="st" id="camStatus">Iniciando…</div>
     <div class="st" id="recStatus"></div>
+    <div class="st" id="camBat"></div>
     <video id="preview" autoplay muted playsinline></video>
     <audio id="talkAudio" autoplay></audio>
     <div class="st" id="talkStatus"></div>
@@ -95,6 +130,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
   <button class="p" id="connect">Conectar</button>
   <div class="st" id="viewStatus"></div>
   <div class="st" id="motionBadge" style="color:#ffb454;font-weight:600"></div>
+  <div class="bat hide" id="bat"><span class="batIcon"><i id="batFill"></i></span><span id="batTxt"></span></div>
   <div id="zbox"><video id="remote" autoplay muted playsinline></video></div>
   <div class="zrow">
     <button id="zOut" aria-label="Diminuir">−</button>
@@ -123,6 +159,14 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
   </details>
   <div class="st">Zoom: roda do mouse ou pinça com os dedos, arraste para mover, toque duas vezes para aproximar.</div>
   <button id="torchView" class="p">🔦 Ligar lanterna</button>
+  <div class="zrow">
+    <button id="blinkView" style="flex:1">✨ Piscar</button>
+    <select id="torchMins" style="flex:1;margin:0" aria-label="Desligar sozinha em">
+      <option value="0.5">Desligar em 30 s</option><option value="1">Desligar em 1 min</option><option value="5">Desligar em 5 min</option>
+      <option value="10" selected>Desligar em 10 min</option><option value="30">Desligar em 30 min</option><option value="0">Nunca desligar</option>
+    </select>
+  </div>
+  <div class="st">O timer apaga a lanterna sozinha e protege o celular do calor. O pisca-pisca dura no máximo 5 minutos.</div>
   <div class="st" id="torchStatus"></div>
   <details id="adj"><summary>⚙️ Ajustes de imagem (sol, brilho, foco)</summary>
     <div id="adjBox">
@@ -264,8 +308,24 @@ async function applyAdj(k, v){
 
 const hasTorch = () => !!stream.getVideoTracks()[0].getCapabilities?.().torch;
 const torchLabel = on => on ? '🔦 Desligar lanterna' : '🔦 Ligar lanterna';
-function torchState(){ return {t:'torch', ok:hasTorch(), on:torch}; }
-async function setTorch(on){
+const MIN_MS = 60000, BLINK_MS = 600, BLINK_MAX_MS = 5 * MIN_MS;   // pisca ~1,6 vez por segundo: lento e seguro
+let torchMins = 10, torchTimer = 0, torchEnd = 0, blinkRun = 0, blinkSeq = 0, blinkLoop = null, blinkQuiet = false;
+const okMins = m => typeof m === 'number' && isFinite(m) && m >= 0 && m <= 120 ? m : null;
+function torchState(){ return {t:'torch', ok:hasTorch(), on:torch, blink:!!blinkRun, left: torchEnd ? Math.max(0, torchEnd - Date.now()) : 0}; }
+function torchUi(failed){
+  $('torchCam').textContent = failed ? '🔦 Não consegui ligar (use a câmera traseira)' : blinkRun ? '✨ Piscando… (toque para parar)' : torchLabel(torch);
+}
+const sendTorch = extra => toViewers({...torchState(), ...extra});
+function clearTorchTimer(){ clearTimeout(torchTimer); torchTimer = 0; torchEnd = 0; }
+async function stopBlink(){
+  if (!blinkRun) return;
+  blinkQuiet = true; blinkRun = 0;
+  if (blinkLoop) await blinkLoop;
+  blinkQuiet = false;
+}
+async function setTorch(on, mins, auto){
+  await stopBlink();
+  if (mins != null) torchMins = mins;
   let failed = false;
   const before = torch;
   try {
@@ -273,8 +333,41 @@ async function setTorch(on){
     await applyAll();
     ignoreUntil = Date.now() + 3000; prev = null;
   } catch { torch = before; failed = true; }
-  $('torchCam').textContent = failed ? '🔦 Não consegui ligar (use a câmera traseira)' : torchLabel(torch);
-  viewers.forEach(c => c.open && c.send({...torchState(), failed}));
+  if (!failed) {
+    clearTorchTimer();
+    if (torch && torchMins > 0) {
+      torchEnd = Date.now() + torchMins * MIN_MS;
+      torchTimer = setTimeout(() => setTorch(false, null, true), torchMins * MIN_MS);   // desliga sozinha
+    }
+  }
+  torchUi(failed);
+  sendTorch({failed, auto: !!auto});
+}
+async function startBlink(mins){
+  if (blinkRun) return;
+  if (mins != null) torchMins = mins;
+  clearTorchTimer();
+  const id = blinkRun = ++blinkSeq;
+  torchEnd = Date.now() + (torchMins > 0 ? Math.min(BLINK_MAX_MS, torchMins * MIN_MS) : BLINK_MAX_MS);
+  blinkLoop = (async () => {
+    let failed = false, st = true;
+    try {
+      while (blinkRun === id && Date.now() < torchEnd) {
+        torch = st; await applyAll();
+        ignoreUntil = Date.now() + 3000; prev = null;   // a luz piscando não conta como movimento
+        st = !st;
+        await new Promise(r => setTimeout(r, BLINK_MS));
+      }
+    } catch { failed = true; }
+    const byUser = blinkQuiet && !failed;
+    if (blinkRun === id) blinkRun = 0;
+    torch = false; try { await applyAll(); } catch {}
+    torchEnd = 0;
+    torchUi(failed);
+    if (!byUser) sendTorch({failed, auto: !failed});
+  })();
+  torchUi(false);
+  sendTorch();
 }
 
 function newCode(){
@@ -440,6 +533,19 @@ function playSound(k, text){
   throw new Error('comando inválido');
 }
 
+/* ---------- bateria do celular da câmera ---------- */
+let batt = null;
+const batMsg = () => batt ? {t:'bat', ok:true, level:Math.round(batt.level * 100), charging:!!batt.charging} : {t:'bat', ok:false};
+function batShow(){ $('camBat').textContent = batt ? `🔋 ${Math.round(batt.level * 100)}%${batt.charging ? ' ⚡ carregando' : ''}` : ''; }
+async function initBattery(){
+  try {
+    batt = await navigator.getBattery();
+    ['levelchange', 'chargingchange'].forEach(ev => batt.addEventListener(ev, () => { batShow(); toViewers(batMsg()); }));
+  } catch { batt = null; }
+  batShow(); toViewers(batMsg());
+  setInterval(() => { batShow(); toViewers(batMsg()); }, 60000);   // reforço, caso algum evento se perca
+}
+
 function startPeer(){
   let code = store.get('camCode');
   if (!code) { code = newCode(); store.set('camCode', code); }
@@ -460,9 +566,11 @@ function startPeer(){
       conn.send(torchState());
       conn.send({t:'motion', on:motionNow});
       conn.send(capsMsg());
+      conn.send(batMsg());
     });
     conn.on('data', async msg => {
-      if (msg.t === 'torch') await setTorch(!!msg.on);
+      if (msg.t === 'torch') await setTorch(!!msg.on, okMins(msg.mins));
+      if (msg.t === 'blink') await (msg.on ? startBlink(okMins(msg.mins)) : setTorch(false));
       if (msg.t === 'adj') await applyAdj(msg.k, msg.v);
       if (msg.t === 'snd') {
         let ok = true;
@@ -502,9 +610,10 @@ $('start').onclick = async () => {
   setInterval(tick, 1000);
   keepAwake();
   startPeer();
+  initBattery();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
-$('torchCam').onclick = () => setTorch(!torch);
+$('torchCam').onclick = () => blinkRun ? setTorch(false) : setTorch(!torch);
 $('dim').onclick = () => show('black');
 $('black').ondblclick = () => show('black', false);
 $('newCode').onclick = () => {
@@ -520,7 +629,7 @@ let me, link, incoming, retry, url;
 function connect(){
   clearTimeout(retry);
   if (me) me.destroy();
-  incoming = null; micCall = null;
+  incoming = null; micCall = null; show('bat', false);
   const code = $('code').value.trim().toUpperCase();
   if (!code) return;
   store.set('viewCode', code);
@@ -540,7 +649,7 @@ function connect(){
     link = p.connect(PREFIX + code, {reliable:true});
     link.on('open', () => { $('viewStatus').textContent = '🟢 Ao vivo'; link.send({t:'list'}); });
     link.on('data', onData);
-    link.on('close', () => again('A conexão caiu.'));
+    link.on('close', () => { show('bat', false); again('A conexão caiu.'); });
   });
   p.on('error', e => again(e.type === 'peer-unavailable' ? 'Câmera não encontrada.' : 'Erro: ' + e.type + '.'));
 }
@@ -586,7 +695,7 @@ $('full').onclick = () => { const b = zb(); document.fullscreenElement ? documen
 document.addEventListener('fullscreenchange', zApply);
 window.addEventListener('resize', zApply);
 
-let items = [], selected = 0, tlList = [];
+let items = [], selected = 0, tlList = [], listSig = '';
 const DAY = 86400000;
 const startOfDay = t => { const d = new Date(t); d.setHours(0,0,0,0); return d.getTime(); };
 let day = startOfDay(Date.now());
@@ -618,9 +727,11 @@ function renderList(){
   if (!axis.childElementCount) for (let h = 0; h <= 24; h += 3) {
     const sp = document.createElement('span'); sp.textContent = h + 'h'; sp.style.left = (h / 24 * 100) + '%'; axis.append(sp);
   }
+  const sig = day + '|' + only + '|' + list.map(x => x.id).join(',');
+  const fresh = sig !== listSig; listSig = sig;
   const rows = list.map(it => {
     const c = document.createElement('div');
-    c.className = 'card' + (it.motion ? ' m' : '') + (it.id === selected ? ' sel' : '');
+    c.className = 'card' + (it.motion ? ' m' : '') + (it.id === selected ? ' sel' : '') + (fresh ? ' enter' : '');
     c.tabIndex = 0; c.setAttribute('role', 'button');
     const t = document.createElement('div'); t.style.fontWeight = '600';
     t.textContent = (it.motion ? '🏃 ' : '') + new Date(it.id).toLocaleTimeString('pt-BR');
@@ -664,6 +775,20 @@ $('sBeep').onclick = () => sendSnd('beep');
 $('sStop').onclick = () => sendSnd('stop');
 $('sSay').onclick = () => { const t = $('sayText').value.trim(); if (t) sendSnd('say', t); };
 $('sayText').onkeydown = e => { if (e.key === 'Enter') $('sSay').click(); };
+let tDeadline = 0, tTimer = 0, tBlink = false;
+function torchTick(){
+  const sec = Math.max(0, Math.ceil((tDeadline - Date.now()) / 1000));
+  $('torchStatus').textContent = `⏳ ${tBlink ? 'O pisca-pisca' : 'A lanterna'} desliga sozinha em ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  if (!sec) clearInterval(tTimer);
+}
+const torchMinsVal = () => +$('torchMins').value;
+{ const saved = store.get('torchMins'); if (saved && [...$('torchMins').options].some(o => o.value === saved)) $('torchMins').value = saved; }
+$('torchMins').onchange = () => {
+  store.set('torchMins', $('torchMins').value);
+  // lanterna acesa (fixa): reinicia a contagem com o novo tempo
+  if ($('torchView').dataset.on && !$('blinkView').dataset.on && link && link.open) link.send({t:'torch', on:true, mins:torchMinsVal()});
+};
+$('blinkView').onclick = () => link && link.open && link.send({t:'blink', on:!$('blinkView').dataset.on, mins:torchMinsVal()});
 let mic = null, micCall = null, talking = false, muteBefore = true, didMute = false;
 async function talkStart(){
   if (talking || !link || !link.open) return;
@@ -717,9 +842,33 @@ function updateAdj(m){
   $('balVal').textContent = bal.value + '%';
   $('adjFail').textContent = m.failed ? 'O celular da câmera não aceitou esse ajuste.' : '';
 }
+function updateBat(m){
+  const b = $('bat');
+  b.className = 'bat';
+  if (!m.ok) { $('batFill').style.width = '0'; $('batTxt').textContent = 'Bateria indisponível neste celular'; $('batTxt').style.color = ''; return; }
+  const lv = m.level, low = lv < 20 && !m.charging;
+  b.className = 'bat' + (lv < 20 ? ' low' : lv < 50 ? ' mid' : '') + (m.charging ? ' chg' : '');
+  $('batFill').style.width = Math.max(4, lv) + '%';
+  $('batTxt').textContent = `${lv}%` + (m.charging ? ' ⚡ carregando' : low ? ' ⚠️ bateria baixa' : '');
+  $('batTxt').style.color = low ? '#f87171' : '';
+}
+function flash(b){ b.classList.remove('sent'); void b.offsetWidth; b.classList.add('sent'); setTimeout(() => b.classList.remove('sent'), 650); }
+$('view').addEventListener('pointerdown', e => {          // onda ao tocar em qualquer botão
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  const r = b.getBoundingClientRect(), size = Math.max(r.width, r.height) * 2;
+  const sp = document.createElement('span'); sp.className = 'ripple';
+  sp.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
+  b.append(sp); setTimeout(() => sp.remove(), 650);
+}, true);
+$('snd').addEventListener('click', e => { const b = e.target.closest('button'); if (b && link && link.open) flash(b); });
+let sirenAnim = 0;
 function onData(msg){
+  if (msg.t === 'bat') { updateBat(msg); return; }
   if (msg.t === 'caps') { updateAdj(msg); return; }
   if (msg.t === 'sndr') {
+    if (msg.ok && msg.k === 'siren') { $('sSiren').classList.add('playing'); clearTimeout(sirenAnim); sirenAnim = setTimeout(() => $('sSiren').classList.remove('playing'), 30000); }
+    if (msg.k === 'stop') { $('sSiren').classList.remove('playing'); clearTimeout(sirenAnim); }
     $('sndMsg').textContent = msg.ok ? '✓ Enviado' : 'O celular da câmera não conseguiu tocar. Confira o volume e se ele tem voz em português.';
     clearTimeout(sndMsgTimer);
     sndMsgTimer = setTimeout(() => $('sndMsg').textContent = 'A sirene para sozinha em 30 segundos. Deixe o volume do celular da câmera alto.', 4000);
@@ -727,9 +876,15 @@ function onData(msg){
   }
   if (msg.t === 'motion') { $('motionBadge').textContent = msg.on ? '🏃 Movimento detectado agora' : ''; return; }
   if (msg.t === 'torch') {
-    $('torchView').dataset.on = msg.on ? '1' : '';
-    $('torchView').textContent = torchLabel(msg.on);
-    $('torchStatus').textContent = msg.failed ? 'O celular da câmera não deixou ligar a lanterna. Ela só funciona na câmera traseira e em aparelhos compatíveis.' : '';
+    const lit = msg.on || msg.blink;
+    $('torchView').dataset.on = lit ? '1' : '';
+    $('torchView').textContent = torchLabel(lit);
+    $('blinkView').dataset.on = msg.blink ? '1' : '';
+    $('blinkView').textContent = msg.blink ? '⏹ Parar de piscar' : '✨ Piscar';
+    clearInterval(tTimer); tBlink = !!msg.blink;
+    if (msg.failed) $('torchStatus').textContent = 'O celular da câmera não deixou ligar a lanterna. Ela só funciona na câmera traseira e em aparelhos compatíveis.';
+    else if (msg.left > 0) { tDeadline = Date.now() + msg.left; torchTick(); tTimer = setInterval(torchTick, 1000); }
+    else $('torchStatus').textContent = msg.auto ? '✓ Desligou sozinha' : '';
     return;
   }
   if (msg.t === 'list') { items = msg.items.slice().reverse(); renderList(); }
@@ -782,7 +937,7 @@ $('tl').onclick = e => {
 };
 $('dayPrev').onclick = () => { day -= DAY; renderList(); };
 $('dayNext').onclick = () => { if (day < startOfDay(Date.now())) { day += DAY; renderList(); } };
-$('torchView').onclick = () => link && link.open && link.send({t:'torch', on:!$('torchView').dataset.on});
+$('torchView').onclick = () => link && link.open && link.send({t:'torch', on:!$('torchView').dataset.on, mins:torchMinsVal()});
 $('refresh').onclick = () => link && link.open && link.send({t:'list'});
 </script>
 </body>

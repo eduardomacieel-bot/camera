@@ -98,7 +98,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
         <option value="800000">Melhor (cerca de 9 GB por dia)</option>
       </select></label>
     <label>Espaço máximo para gravações
-      <select id="limit"><option value="1">1 GB</option><option value="2" selected>2 GB</option><option value="5">5 GB</option><option value="10">10 GB</option></select></label>
+      <select id="limit"><option value="1" selected>1 GB (recomendado para 3 GB RAM)</option><option value="2">2 GB</option><option value="5">5 GB</option><option value="10">10 GB</option></select></label>
     <label>Quando gravar
       <select id="mode">
         <option value="always">Sempre (marcando os trechos com movimento)</option>
@@ -107,6 +107,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
     <label>Sensibilidade do movimento
       <select id="sens"><option value="alta">Alta</option><option value="media" selected>Média</option><option value="baixa">Baixa</option></select></label>
     <label><input type="checkbox" id="audio" style="width:auto"> Gravar áudio também</label>
+    <label><input type="checkbox" id="autoReload" style="width:auto" checked> Reinício preventivo a cada 4h (evita fechar no Android)</label>
     <button class="p" id="start">Iniciar câmera</button>
   </div>
   <div id="camLive" class="hide">
@@ -121,6 +122,7 @@ summary{padding:12px;border:1px solid #333b46;border-radius:10px;background:#1b2
     <div class="st" id="sndStatus"></div>
     <button id="torchCam">🔦 Ligar lanterna</button>
     <button id="dim">Escurecer a tela (toque 2x para voltar)</button>
+    <button id="stopCam">Parar câmera / voltar às opções</button>
     <button id="newCode">Gerar novo código</button>
   </div>
 </section>
@@ -206,11 +208,14 @@ const $ = id => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hide', !on);
 const PREFIX = 'vigiawifi-';
 const PEER_OPTS = {config:{iceServers:[]}};   // sem servidores de retransmissão: só conecta na rede local
-const SEGMENT_MS = 5 * 60 * 1000;
+const FPS = 10;                               // 10 fps alivia CPU/GPU/RAM em aparelhos com 3 GB
+const SEGMENT_MS = 60 * 1000;                 // 1 min por trecho: reduz em 5x o pico de RAM
+const AUTO_RELOAD_MS = 4 * 60 * 60 * 1000;    // reinício preventivo a cada 4h
 const CHUNK = 64 * 1024;
 const store = {
   get(k){ try { return localStorage.getItem(k) } catch { return null } },
-  set(k,v){ try { localStorage.setItem(k,v) } catch {} }
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} },
+  del(k){ try { localStorage.removeItem(k) } catch {} }
 };
 const fmt = t => new Date(t).toLocaleString('pt-BR');
 const mb = n => (n / 1048576).toFixed(1) + ' MB';
@@ -242,7 +247,7 @@ const getVideo = id => tx('readonly', (m,v) => v.get(id));
 const remove = id => tx('readwrite', (m,v) => { m.delete(id); v.delete(id); });
 
 async function trim(maxBytes){
-  const list = await allMeta();
+  const list = (await allMeta()).sort((a, b) => a.id - b.id);   // sempre remove os mais antigos
   let total = list.reduce((s,x) => s + x.size, 0);
   while (total > maxBytes && list.length > 1) {
     const old = list.shift();
@@ -259,6 +264,7 @@ async function saveSegment(id, blob, maxBytes, extra = {}){
 
 /* ---------- CÂMERA ---------- */
 let stream, peer, wake, torch = false;
+let drawTimer = 0, tickTimer = 0, camStartedAt = 0, reloading = false;
 const viewers = new Set();
 const toViewers = m => viewers.forEach(c => c.open && c.send(m));
 let adj = (() => { try { return JSON.parse(store.get('adj') || '{}'); } catch { return {}; } })();
@@ -268,9 +274,35 @@ function setBalance(l){
   const e = 1 / (1 + l * 1.2);
   ['gR','gG','gB'].forEach(i => $(i).setAttribute('exponent', e));
 }
+function saveCamPrefs(){
+  store.set('camPrefs', JSON.stringify({
+    facing: $('facing').value,
+    rate: $('rate').value,
+    limit: $('limit').value,
+    mode: $('mode').value,
+    sens: $('sens').value,
+    audio: $('audio').checked,
+    autoReload: $('autoReload').checked
+  }));
+}
+function loadCamPrefs(){
+  try {
+    const p = JSON.parse(store.get('camPrefs') || '{}');
+    if (p.facing) $('facing').value = p.facing;
+    if (p.rate) $('rate').value = p.rate;
+    if (p.limit) $('limit').value = p.limit;
+    if (p.mode) $('mode').value = p.mode;
+    if (p.sens) $('sens').value = p.sens;
+    if (typeof p.audio === 'boolean') $('audio').checked = p.audio;
+    if (typeof p.autoReload === 'boolean') $('autoReload').checked = p.autoReload;
+  } catch {}
+}
 // aplica tudo junto, porque cada applyConstraints substitui o anterior
 async function applyAll(){
-  const t = stream.getVideoTracks()[0], c = t.getCapabilities?.() || {}, a = {};
+  if (!stream) return;
+  const t = stream.getVideoTracks()[0];
+  if (!t || t.readyState !== 'live') return;
+  const c = t.getCapabilities?.() || {}, a = {};
   if (c.torch || torch) a.torch = torch;
   if (adj.exp != null && c.exposureCompensation) a.exposureCompensation = adj.exp;
   if (adj.focusMode && Array.isArray(c.focusMode) && c.focusMode.includes(adj.focusMode)) {
@@ -280,6 +312,7 @@ async function applyAll(){
   if (Object.keys(a).length) await t.applyConstraints({advanced:[a]});
 }
 function capsMsg(){
+  if (!stream) return {t:'caps', exp:null, focus:null, bal:adj.bal};
   const t = stream.getVideoTracks()[0], c = t.getCapabilities?.() || {}, st = t.getSettings?.() || {};
   const ex = c.exposureCompensation, fd = c.focusDistance;
   return {t:'caps',
@@ -306,9 +339,9 @@ async function applyAdj(k, v){
   toViewers({...capsMsg(), failed});
 }
 
-const hasTorch = () => !!stream.getVideoTracks()[0].getCapabilities?.().torch;
+const hasTorch = () => !!stream?.getVideoTracks()[0]?.getCapabilities?.().torch;
 const torchLabel = on => on ? '🔦 Desligar lanterna' : '🔦 Ligar lanterna';
-const MIN_MS = 60000, BLINK_MS = 600, BLINK_MAX_MS = 5 * MIN_MS;   // pisca ~1,6 vez por segundo: lento e seguro
+const MIN_MS = 60000, BLINK_MS = 600, BLINK_MAX_MS = 5 * MIN_MS;
 let torchMins = 10, torchTimer = 0, torchEnd = 0, blinkRun = 0, blinkSeq = 0, blinkLoop = null, blinkQuiet = false;
 const okMins = m => typeof m === 'number' && isFinite(m) && m >= 0 && m <= 120 ? m : null;
 function torchState(){ return {t:'torch', ok:hasTorch(), on:torch, blink:!!blinkRun, left: torchEnd ? Math.max(0, torchEnd - Date.now()) : 0}; }
@@ -337,7 +370,7 @@ async function setTorch(on, mins, auto){
     clearTorchTimer();
     if (torch && torchMins > 0) {
       torchEnd = Date.now() + torchMins * MIN_MS;
-      torchTimer = setTimeout(() => setTorch(false, null, true), torchMins * MIN_MS);   // desliga sozinha
+      torchTimer = setTimeout(() => setTorch(false, null, true), torchMins * MIN_MS);
     }
   }
   torchUi(failed);
@@ -354,7 +387,7 @@ async function startBlink(mins){
     try {
       while (blinkRun === id && Date.now() < torchEnd) {
         torch = st; await applyAll();
-        ignoreUntil = Date.now() + 3000; prev = null;   // a luz piscando não conta como movimento
+        ignoreUntil = Date.now() + 3000; prev = null;
         st = !st;
         await new Promise(r => setTimeout(r, BLINK_MS));
       }
@@ -379,17 +412,18 @@ async function keepAwake(){
 }
 async function openCamera(){
   stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: $('facing').value, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:15} },
+    video: { facingMode: $('facing').value, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:FPS} },
     audio: $('audio').checked
   });
   $('preview').srcObject = stream;
   if (out) { out.getAudioTracks().forEach(t => out.removeTrack(t)); stream.getAudioTracks().forEach(t => out.addTrack(t)); }
-  setTimeout(async () => { try { await applyAll(); } catch {} toViewers(capsMsg()); }, 500);   // algumas câmeras só informam a lanterna depois de abrir
+  setTimeout(async () => { try { await applyAll(); } catch {} toViewers(capsMsg()); }, 500);
 }
 /* ---------- captura com data/hora, movimento e gravação ---------- */
 const POST_MS = 15000;                       // continua gravando 15 s depois do último movimento
 const THRESH = {alta:0.008, media:0.025, baixa:0.06};
 let out, cv, ctx, mcv, mctx, prev = null, motionNow = false, lastMotion = 0;
+let curBuf = new Uint8Array(64 * 48);        // buffer reutilizável (reduz pressão no GC)
 let rec = null, reopening = false, ignoreUntil = 0, frameN = 0, savedText = '';
 
 function setupOutput(){
@@ -397,7 +431,7 @@ function setupOutput(){
   ctx = cv.getContext('2d');
   mcv = document.createElement('canvas'); mcv.width = 64; mcv.height = 48;
   mctx = mcv.getContext('2d', {willReadFrequently:true});
-  out = cv.captureStream(15);
+  out = cv.captureStream(FPS);
   stream.getAudioTracks().forEach(t => out.addTrack(t));
 }
 function draw(){
@@ -414,20 +448,20 @@ function draw(){
   ctx.fillRect(4, 4, ctx.measureText(txt).width + size, size * 1.5);
   ctx.fillStyle = '#fff';
   ctx.fillText(txt, 4 + size / 2, 4 + size * 0.25);
-  if (++frameN % 3 === 0) detect(v);
+  if (++frameN % 5 === 0) detect(v);         // 2x por segundo em 10 fps
 }
 function detect(v){
   mctx.drawImage(v, 0, 0, 64, 48);
   const d = mctx.getImageData(0, 0, 64, 48).data;
-  const cur = new Uint8Array(64 * 48);
-  for (let i = 0; i < cur.length; i++) cur[i] = (d[i*4] * 3 + d[i*4+1] * 6 + d[i*4+2]) / 10;
+  for (let i = 0; i < curBuf.length; i++) curBuf[i] = (d[i*4] * 3 + d[i*4+1] * 6 + d[i*4+2]) / 10;
   const now = Date.now();
   if (prev && now > ignoreUntil) {
     let n = 0;
-    for (let i = 0; i < cur.length; i++) if (Math.abs(cur[i] - prev[i]) > 25) n++;
-    if (n / cur.length > THRESH[$('sens').value]) lastMotion = now;
+    for (let i = 0; i < curBuf.length; i++) if (Math.abs(curBuf[i] - prev[i]) > 25) n++;
+    if (n / curBuf.length > THRESH[$('sens').value]) lastMotion = now;
   }
-  prev = cur;
+  if (!prev) prev = new Uint8Array(64 * 48);
+  prev.set(curBuf);
   const on = now - lastMotion < 2000;
   if (on !== motionNow) { motionNow = on; viewers.forEach(c => c.open && c.send({t:'motion', on})); }
 }
@@ -439,17 +473,24 @@ function startRec(){
   r.ondataavailable = e => e.data.size && info.parts.push(e.data);
   r.onstop = async () => {
     try {
-      if (info.parts.length) await saveSegment(info.id, new Blob(info.parts, {type:r.mimeType}), max, {motion:info.motion, end:Date.now()});
+      if (info.parts.length) {
+        const blob = new Blob(info.parts, {type:r.mimeType});
+        info.parts.length = 0;               // libera imediatamente os chunks da RAM
+        await saveSegment(info.id, blob, max, {motion:info.motion, end:Date.now()});
+      }
       const l = await allMeta();
       savedText = `${l.length} trecho(s) salvos, ${mb(l.reduce((s,x) => s + x.size, 0))}`;
-    } catch (e) { savedText = '⚠️ Falha ao salvar: ' + (e && e.message); }
+    } catch (e) {
+      info.parts.length = 0;
+      savedText = '⚠️ Falha ao salvar: ' + (e && e.message);
+    }
   };
   r.start(1000);
   rec = {r, info};
 }
 function stopRec(){ if (rec && rec.r.state !== 'inactive') rec.r.stop(); rec = null; }
 async function tick(){
-  if (reopening) return;
+  if (reopening || reloading) return;
   if (stream.getVideoTracks()[0].readyState !== 'live') {
     reopening = true; stopRec();
     try { await openCamera(); } catch {}
@@ -462,7 +503,25 @@ async function tick(){
     if (now - rec.info.start >= SEGMENT_MS || (only && now - lastMotion > POST_MS)) stopRec();
   }
   if (!rec && (!only || now - lastMotion < 2000)) startRec();
-  $('recStatus').textContent = (rec ? (only ? '🔴 Gravando movimento' : '🔴 Gravando') : '👀 Vigiando, esperando movimento') + (savedText ? ' · ' + savedText : '');
+  const upMin = Math.floor((now - camStartedAt) / 60000);
+  const autoInfo = $('autoReload').checked ? ` · reinício em ${Math.max(0, Math.round(AUTO_RELOAD_MS / 60000) - upMin)} min` : '';
+  $('recStatus').textContent = (rec ? (only ? '🔴 Gravando movimento' : '🔴 Gravando') : '👀 Vigiando, esperando movimento') + (savedText ? ' · ' + savedText : '') + autoInfo;
+
+  // reinício preventivo: aguarda não estar em movimento ativo para salvar limpo e recarregar
+  if ($('autoReload').checked && now - camStartedAt >= AUTO_RELOAD_MS && !motionNow) {
+    reloading = true;
+    $('recStatus').textContent = '🔄 Reiniciando câmera para liberar memória…';
+    if (rec && rec.r.state !== 'inactive') {
+      const done = new Promise(res => {
+        const orig = rec.r.onstop;
+        rec.r.onstop = async e => { if (orig) await orig(e); res(); };
+      });
+      stopRec();
+      await Promise.race([done, new Promise(res => setTimeout(res, 4000))]);
+    }
+    store.set('camAutoStart', '1');
+    location.reload();
+  }
 }
 async function sendVideo(conn, id){
   const blob = await getVideo(id);
@@ -534,7 +593,7 @@ function playSound(k, text){
 }
 
 /* ---------- bateria do celular da câmera ---------- */
-let batt = null;
+let batt = null, batInterval = 0;
 const batMsg = () => batt ? {t:'bat', ok:true, level:Math.round(batt.level * 100), charging:!!batt.charging} : {t:'bat', ok:false};
 function batShow(){ $('camBat').textContent = batt ? `🔋 ${Math.round(batt.level * 100)}%${batt.charging ? ' ⚡ carregando' : ''}` : ''; }
 async function initBattery(){
@@ -543,7 +602,8 @@ async function initBattery(){
     ['levelchange', 'chargingchange'].forEach(ev => batt.addEventListener(ev, () => { batShow(); toViewers(batMsg()); }));
   } catch { batt = null; }
   batShow(); toViewers(batMsg());
-  setInterval(() => { batShow(); toViewers(batMsg()); }, 60000);   // reforço, caso algum evento se perca
+  clearInterval(batInterval);
+  batInterval = setInterval(() => { batShow(); toViewers(batMsg()); }, 60000);
 }
 
 function startPeer(){
@@ -552,7 +612,7 @@ function startPeer(){
   $('myCode').textContent = code;
   peer = new Peer(PREFIX + code, PEER_OPTS);
   peer.on('open', () => $('camStatus').textContent = '🟢 Pronta para ser assistida');
-  peer.on('call', call => {   // interfone: voz de quem assiste
+  peer.on('call', call => {
     if (![...viewers].some(c => c.peer === call.peer)) return call.close();
     call.answer();
     call.on('stream', st => { const a = $('talkAudio'); a.srcObject = st; a.volume = 1; a.play().catch(() => {}); });
@@ -569,6 +629,7 @@ function startPeer(){
       conn.send(batMsg());
     });
     conn.on('data', async msg => {
+      if (!msg || typeof msg !== 'object') return;
       if (msg.t === 'torch') await setTorch(!!msg.on, okMins(msg.mins));
       if (msg.t === 'blink') await (msg.on ? startBlink(okMins(msg.mins)) : setTorch(false));
       if (msg.t === 'adj') await applyAdj(msg.k, msg.v);
@@ -593,24 +654,41 @@ function startPeer(){
   });
 }
 
-$('goCam').onclick = () => { show('home', false); show('cam'); };
-$('start').onclick = async () => {
+async function startCameraFlow(fromAuto = false){
   $('start').disabled = true;
+  saveCamPrefs();
   try { await openCamera(); }
   catch (e) {
     $('start').disabled = false;
-    return alert('Não consegui abrir a câmera. Abra a página por um endereço https:// e permita o acesso.\n\n' + e.message);
+    store.del('camAutoStart');
+    if (!fromAuto) alert('Não consegui abrir a câmera. Abra a página por um endereço https:// e permita o acesso.\n\n' + e.message);
+    return;
   }
-  show('camSetup', false); show('camLive');
+  store.set('camAutoStart', '1');
+  show('home', false); show('cam'); show('camSetup', false); show('camLive');
   try { await navigator.storage.persist(); } catch {}
   setupOutput();
   setBalance(adj.bal);
   try { audioCtx(); const u = new SpeechSynthesisUtterance(''); u.volume = 0; speechSynthesis.speak(u); speechSynthesis.getVoices(); } catch {}
-  setInterval(draw, 1000 / 15);
-  setInterval(tick, 1000);
+  clearInterval(drawTimer); clearInterval(tickTimer);
+  camStartedAt = Date.now();
+  drawTimer = setInterval(draw, 1000 / FPS);
+  tickTimer = setInterval(tick, 1000);
   keepAwake();
   startPeer();
   initBattery();
+  if (fromAuto) show('black');             // mantém a tela escurecida após reinício automático
+}
+
+$('goCam').onclick = () => { loadCamPrefs(); show('home', false); show('cam'); };
+$('start').onclick = () => startCameraFlow(false);
+$('stopCam').onclick = () => {
+  store.del('camAutoStart');
+  clearInterval(drawTimer); clearInterval(tickTimer); clearInterval(batInterval);
+  stopRec();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (peer && !peer.destroyed) peer.destroy();
+  location.reload();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
 $('torchCam').onclick = () => blinkRun ? setTorch(false) : setTorch(!torch);
@@ -625,6 +703,7 @@ $('newCode').onclick = () => {
 
 /* ---------- ASSISTIR ---------- */
 let me, link, incoming, retry, url;
+let mic = null, micCall = null, talking = false, muteBefore = true, didMute = false;
 
 function connect(){
   clearTimeout(retry);
@@ -785,20 +864,18 @@ const torchMinsVal = () => +$('torchMins').value;
 { const saved = store.get('torchMins'); if (saved && [...$('torchMins').options].some(o => o.value === saved)) $('torchMins').value = saved; }
 $('torchMins').onchange = () => {
   store.set('torchMins', $('torchMins').value);
-  // lanterna acesa (fixa): reinicia a contagem com o novo tempo
   if ($('torchView').dataset.on && !$('blinkView').dataset.on && link && link.open) link.send({t:'torch', on:true, mins:torchMinsVal()});
 };
 $('blinkView').onclick = () => link && link.open && link.send({t:'blink', on:!$('blinkView').dataset.on, mins:torchMinsVal()});
-let mic = null, micCall = null, talking = false, muteBefore = true, didMute = false;
 async function talkStart(){
   if (talking || !link || !link.open) return;
   talking = true;
   try {
     if (!mic) mic = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
-    if (!talking) return;                       // soltou o botão antes de liberar o microfone
+    if (!talking) return;
     if (!micCall || !micCall.open) micCall = me.call(PREFIX + $('code').value.trim().toUpperCase(), mic);
     mic.getAudioTracks().forEach(t => t.enabled = true);
-    muteBefore = $('remote').muted; $('remote').muted = true; didMute = true;   // evita eco
+    muteBefore = $('remote').muted; $('remote').muted = true; didMute = true;
     link.send({t:'talk', on:true});
     $('talk').classList.add('on'); $('talk').textContent = '🎤 Falando… (solte para parar)';
     $('talkMsg').textContent = 'Sua voz sai no celular da câmera. Deixe o volume dele alto.';
@@ -853,7 +930,7 @@ function updateBat(m){
   $('batTxt').style.color = low ? '#f87171' : '';
 }
 function flash(b){ b.classList.remove('sent'); void b.offsetWidth; b.classList.add('sent'); setTimeout(() => b.classList.remove('sent'), 650); }
-$('view').addEventListener('pointerdown', e => {          // onda ao tocar em qualquer botão
+$('view').addEventListener('pointerdown', e => {
   const b = e.target.closest('button');
   if (!b || b.disabled) return;
   const r = b.getBoundingClientRect(), size = Math.max(r.width, r.height) * 2;
@@ -933,12 +1010,18 @@ $('tl').onclick = e => {
     const d = t < it.id ? it.id - t : t > end ? t - end : 0;
     if (d < dist) { dist = d; best = it; }
   }
-  if (best && dist <= 30 * 60000) openItem(best);   // toque perto de um trecho (até 30 min)
+  if (best && dist <= 30 * 60000) openItem(best);
 };
 $('dayPrev').onclick = () => { day -= DAY; renderList(); };
 $('dayNext').onclick = () => { if (day < startOfDay(Date.now())) { day += DAY; renderList(); } };
 $('torchView').onclick = () => link && link.open && link.send({t:'torch', on:!$('torchView').dataset.on, mins:torchMinsVal()});
 $('refresh').onclick = () => link && link.open && link.send({t:'list'});
+
+/* ---------- auto-start após reinício preventivo ---------- */
+if (store.get('camAutoStart') === '1') {
+  loadCamPrefs();
+  setTimeout(() => startCameraFlow(true), 800);
+}
 </script>
 </body>
 </html>
